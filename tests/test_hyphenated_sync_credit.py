@@ -63,6 +63,57 @@ def test_hyphenated_snh_service_label_does_not_become_speaker(tmp_path: Path) ->
     assert result["blocks"][0]["speaker"] == ""
 
 
+@pytest.mark.parametrize(
+    ("credit", "speaker", "take"),
+    [
+        ("СНХ-МИРОШНИК-3", "МИРОШНИК", "3"),
+        ("СНХ–ИВАНОВ-ПЕТРОВ-12", "ИВАНОВ-ПЕТРОВ", "12"),
+        ("СНХ-ИВАНОВ–3", "ИВАНОВ", "3"),
+        ("СНХ-ИВАНОВ—3", "ИВАНОВ", "3"),
+        ("СНХ — СМИРНОВ — 007", "СМИРНОВ", "007"),
+    ],
+)
+def test_hyphenated_snh_credit_separates_take_number_from_speaker(
+    tmp_path: Path, credit: str, speaker: str, take: str
+) -> None:
+    original = f"{credit} 00:01:15 — Проверяемая реплика."
+    source = tmp_path / "scenario.txt"
+    source.write_text(original + "\n", encoding="utf-8")
+
+    result = generate_normalization(
+        source,
+        tmp_path / "normalized.json",
+        memory_path=tmp_path / "memory.sqlite3",
+        use_llm=False,
+    )
+
+    block = result["blocks"][0]
+    assert block["speaker"] == speaker
+    assert block["source_description"] == take
+    assert block["original_text"] == original
+    assert block["sync_fragments"][0]["timecode_start"] == "00:01:15"
+    assert block["sync_fragments"][0]["text"] == "Проверяемая реплика."
+    assert not any(
+        issue["code"] == "sync_no_speaker" for issue in validate_for_confirmation_detailed(result)
+    )
+
+
+def test_hyphenated_snh_numbered_service_label_stays_unassigned(tmp_path: Path) -> None:
+    source = tmp_path / "scenario.txt"
+    source.write_text("СНХ-СТЕНДАП-3 00:01:15 — Текст.\n", encoding="utf-8")
+
+    result = generate_normalization(
+        source,
+        tmp_path / "normalized.json",
+        memory_path=tmp_path / "memory.sqlite3",
+        use_llm=False,
+    )
+
+    block = result["blocks"][0]
+    assert block["type"] == "sync"
+    assert block["speaker"] == ""
+
+
 def test_hyphenated_snh_file_header_extracts_speaker(tmp_path: Path) -> None:
     source = tmp_path / "scenario.txt"
     source.write_text(

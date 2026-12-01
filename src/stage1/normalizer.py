@@ -228,7 +228,7 @@ _EXPLICIT_SYNC_CREDIT = re.compile(
 # whitespace or a hyphen separator, the credit by a dash and an optional media file name.
 _SNH_DASH_CREDIT = re.compile(
     r"^\s*(?P<marker>СНХ|СИНХРОН|SYNC)(?:\s*[-–—]\s*|\s*:\s*|\s+)"
-    r"(?P<credit>[А-ЯЁA-Z][^—–\n]{1,300}?)\s+"
+    r"(?P<credit>[А-ЯЁA-Z][^—–\n]{1,300}?(?:[–—]\s*[0-9]{1,3})?)\s+"
     # The dash is optional when the credit is directly followed by a timecode
     # (``СНХ ПОПОВ 00:12:06 — реплика``); such a credit carries no media file.
     r"(?:(?P<dash>[—–-])\s+|(?=\[?\d{1,2}[:.\-][0-5]\d))"
@@ -1409,6 +1409,12 @@ def clean_voiceover_splice_markers(blocks: list[NormalizedBlock]) -> None:
         block.normalized_text = strip_tts_splice_markers(block.normalized_text)
 
 
+def prepare_normalization_for_confirmation(scenario: NormalizedScenario) -> None:
+    """Apply deterministic repairs before validating or publishing a draft."""
+    clean_voiceover_splice_markers(scenario.blocks)
+    _apply_host_standup_text(scenario.blocks)
+
+
 def _flag_changed_scene_openers(blocks: list[NormalizedBlock]) -> None:
     """Warn on replies whose scene opener is no longer a LIFE/SYNC/HOST block.
 
@@ -1475,9 +1481,7 @@ def _confirm_normalization_unlocked(
     source_path = Path(source_path_override) if source_path_override else Path(scenario.source)
     if not source_path.exists() or _file_hash(source_path) != scenario.source_hash:
         raise SourceChangedError("Source scenario changed after normalization")
-    # Deterministic, LLM-free: also repairs documents normalized before the rule existed.
-    clean_voiceover_splice_markers(scenario.blocks)
-    _apply_host_standup_text(scenario.blocks)
+    prepare_normalization_for_confirmation(scenario)
     issues = [
         issue
         for issue in validate_for_confirmation_detailed(scenario)
@@ -2746,12 +2750,23 @@ _CREDIT_FILE_TAIL_WORD = re.compile(r"[A-Z][A-Za-z0-9_\-.]*")
 
 
 def _split_credit_media_tail(speaker: str) -> tuple[str, str]:
-    """Split ``ОТЕЦ АВРААМ 01`` / ``ИМЯ 03_09_26_ARHITECTOR DEMIDOV`` into name and file tail.
+    """Split a recording number or file tail from the name.
 
+    A take number may follow a dash (``ИВАНОВ-ПЕТРОВ-03``) or a space.
     The tail starts at the first take number (``01``) or file-like token (``_``
     or Latin letters with digits) and may continue with Latin capital words.  A
     speaker without such a tail (or consisting only of one) is returned as is.
     """
+    take = re.fullmatch(r"(?P<name>.+?)\s*[-–—]\s*(?P<number>[0-9]{1,3})", speaker)
+    if take:
+        name = take.group("name").strip()
+        if (
+            _is_credit_name(name)
+            and has_speaker_name(name)
+            and _looks_like_plausible_sync_credit(name)
+        ):
+            return name, take.group("number")
+
     words = speaker.split()
     for position in range(1, len(words)):
         if not _CREDIT_FILE_TOKEN.fullmatch(words[position]):

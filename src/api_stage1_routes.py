@@ -11,9 +11,9 @@ from cost_budget import CostBudget, CostBudgetExceeded
 from stage1.normalization_models import NormalizedScenario
 from stage1.normalizer import (
     _prepared_projection,
-    clean_voiceover_splice_markers,
     diff_normalization_snapshot,
     list_normalization_history,
+    prepare_normalization_for_confirmation,
     restore_normalization_snapshot,
     invalidate_video_cue_seed_cache,
     validate_for_confirmation_detailed,
@@ -193,7 +193,7 @@ def _stage1_normalization_job_get(services: ModuleType, job_id: str):
             job = persisted
     if job is None:
         return services._json_error("normalization job not found", 404)
-    return jsonify({"ok": True, "result": job})
+    return jsonify({"ok": True, "result": _normalization_job_with_validation(job)})
 
 
 def _stage1_normalization_job_status(services: ModuleType):
@@ -212,7 +212,15 @@ def _stage1_normalization_job_status(services: ModuleType):
         if candidates
         else services._load_persisted_normalization_job(project)
     )
-    return jsonify({"ok": True, "result": latest or {}})
+    return jsonify({"ok": True, "result": _normalization_job_with_validation(latest or {})})
+
+
+def _normalization_job_with_validation(job: dict) -> dict:
+    """Add draft validation to a completed job's response without persisting it."""
+    result = job.get("result")
+    if job.get("status") != "completed" or not isinstance(result, dict):
+        return job
+    return {**job, "result": _normalization_with_validation(result)}
 
 
 def _stage1_openrouter_usage(services: ModuleType):
@@ -254,6 +262,7 @@ def _stage1_normalization_generate(services: ModuleType):
             ),
             budget=budget,
         )
+        result = _normalization_with_validation(result)
     except Exception as exc:
         return services._normalization_exception(exc)
     return jsonify({"ok": True, "project": project, "result": result})
@@ -272,7 +281,7 @@ def _stage1_normalization_get(services: ModuleType):
                 paths["normalized"],
                 source_path=source_path,
             )
-        result = services.load_normalization(paths["normalized"])
+        result = _normalization_with_validation(services.load_normalization(paths["normalized"]))
     except Exception as exc:
         return services._normalization_exception(exc)
     return jsonify({"ok": True, "project": project, "result": result})
@@ -291,6 +300,7 @@ def _stage1_normalization_save(services: ModuleType):
         result = services.save_normalization(
             paths["normalized"], document, expected_revision=expected_revision
         )
+        result = _normalization_with_validation(result)
     except Exception as exc:
         return services._normalization_exception(exc)
     return jsonify({"ok": True, "project": project, "result": result})
@@ -411,6 +421,12 @@ def _stage1_normalization_learning_preview(services: ModuleType):
     )
 
 
+def _confirmation_preview_scenario(document: dict) -> NormalizedScenario:
+    scenario = NormalizedScenario.from_dict(document)
+    prepare_normalization_for_confirmation(scenario)
+    return scenario
+
+
 def _confirmation_preview(document: dict) -> dict:
     """Read-only view of what confirming the current draft would do.
 
@@ -418,8 +434,7 @@ def _confirmation_preview(document: dict) -> dict:
     (``{code, uid, order, message, severity}``); ``tts_preview`` lists the blocks
     that would be voiced after automatic splice-marker cleanup on confirmation.
     """
-    scenario = NormalizedScenario.from_dict(document)
-    clean_voiceover_splice_markers(scenario.blocks)
+    scenario = _confirmation_preview_scenario(document)
     orders = {block.uid: block.order for block in scenario.blocks}
     return {
         "validation": validate_for_confirmation_detailed(scenario),
@@ -431,6 +446,14 @@ def _confirmation_preview(document: dict) -> dict:
             }
             for item in _prepared_projection(scenario)["items"]
         ],
+    }
+
+
+def _normalization_with_validation(document: dict) -> dict:
+    """Add current confirmation issues to a response without changing stored data."""
+    return {
+        **document,
+        "validation": validate_for_confirmation_detailed(_confirmation_preview_scenario(document)),
     }
 
 

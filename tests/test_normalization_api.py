@@ -229,6 +229,44 @@ class NormalizationApiTest(unittest.TestCase):
             409,
         )
 
+    def test_normalization_responses_include_current_confirmation_validation(self) -> None:
+        source = self.projects / "demo" / "input" / "scenario.txt"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("СНХ: Ответ без подписи.\n", encoding="utf-8")
+
+        generated_response = self.client.post(
+            "/stage1/normalization/generate",
+            json={"project": "demo", "input_path": str(source), "use_llm": False},
+        )
+        self.assertEqual(generated_response.status_code, 200)
+        generated = generated_response.get_json()["result"]
+        self.assertEqual(generated["revision"], 1)
+        self.assertEqual(
+            [(issue["code"], issue["order"]) for issue in generated["validation"]],
+            [("sync_no_speaker", 1)],
+        )
+
+        loaded = self.client.get("/stage1/normalization?project=demo").get_json()["result"]
+        self.assertEqual(loaded["revision"], 1)
+        self.assertEqual(loaded["validation"], generated["validation"])
+
+        generated["blocks"][0]["speaker"] = "Иван Иванов"
+        saved_response = self.client.put(
+            "/stage1/normalization",
+            json={
+                "project": "demo",
+                "revision": 1,
+                "blocks": generated["blocks"],
+            },
+        )
+        self.assertEqual(saved_response.status_code, 200)
+        saved = saved_response.get_json()["result"]
+        self.assertEqual(saved["revision"], 2)
+        self.assertEqual(saved["validation"], [])
+        self.assertIn("speaker", saved["blocks"][0]["manual_fields"])
+        normalized_path = self.projects / "demo" / "work" / "scenario_normalized.json"
+        self.assertNotIn("validation", json.loads(normalized_path.read_text(encoding="utf-8")))
+
     def test_async_normalization_job_returns_pollable_result(self) -> None:
         source = self._source()
 
@@ -252,6 +290,7 @@ class NormalizationApiTest(unittest.TestCase):
         self.assertEqual(status.status_code, 200)
         self.assertEqual(status.get_json()["result"]["status"], "completed")
         self.assertTrue(status.get_json()["result"]["result"]["blocks"])
+        self.assertIn("validation", status.get_json()["result"]["result"])
         with api._NORMALIZATION_JOBS_LOCK:
             api._NORMALIZATION_JOBS.clear()
         restored = self.client.get("/stage1/normalization-jobs/status?project=demo")
@@ -596,6 +635,7 @@ class NormalizationApiTest(unittest.TestCase):
         self.assertEqual(preview.status_code, 200, preview.get_json())
         result = preview.get_json()["result"]
         self.assertEqual(result["revision"], saved["revision"])
+        self.assertEqual(result["validation"], saved["validation"])
         self.assertIn("candidates", result)
         blocking = [i for i in result["validation"] if i["severity"] == "error"]
         self.assertIn("service_label_in_tts", {i["code"] for i in blocking})
