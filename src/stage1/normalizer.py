@@ -68,6 +68,7 @@ from .scenario_structure import (
     ParagraphStructure,
     canonicalize_timecodes,
     find_repeated_author_numbers,
+    find_timecodes,
     is_editorial_date,
     parse_paragraph,
     parse_timecode,
@@ -700,6 +701,7 @@ def _generate_normalization_unlocked(
     paragraphs = _merge_snh_credit_headers(_extract_paragraphs(input_path))
     now = _utcnow()
     blocks: list[NormalizedBlock] = []
+    weak_technical_uids: set[str] = set()
 
     with NormalizationMemory(memory_path or DEFAULT_MEMORY_PATH) as memory:
         # Computed once per run (not per block): building it requires a
@@ -726,7 +728,15 @@ def _generate_normalization_unlocked(
                 BlockType.LIFE.value,
                 BlockType.SYNC.value,
             )
-            _classify_by_rules(block, memory, video_cue_re, in_scene, known_speakers, after_zk)
+            _classify_by_rules(
+                block,
+                memory,
+                video_cue_re,
+                in_scene,
+                known_speakers,
+                after_zk,
+                weak_technical_uids=weak_technical_uids,
+            )
             for warning in (
                 *_paragraph_structure(original).warnings,
                 *timecode_warnings(original),
@@ -765,7 +775,7 @@ def _generate_normalization_unlocked(
 
         _warn_repeated_author_numbers(blocks)
         _annotate_section_headings(blocks)
-        _annotate_continuation_context(blocks, video_cue_re)
+        _annotate_continuation_context(blocks, video_cue_re, weak_technical_uids)
         # Continuation context can supply a speaker only after the first
         # metadata pass.  Re-extract its fragments now so a bare timecoded
         # continuation remains independently searchable in Stage 2.
@@ -1687,6 +1697,10 @@ def validate_for_confirmation_detailed(
                 and block.original_text.strip().endswith(":")
                 and not _TIMECODE.search(block.original_text)
                 and not (
+                    block.continuation_of_type == BlockType.SYNC.value
+                    and _SYNC_QUOTE_INTRO.search(block.original_text)
+                )
+                and not (
                     "normalized_text" in block.manual_fields
                     and block.normalized_text.strip() != block.original_text.strip()
                 )
@@ -2015,7 +2029,9 @@ def _annotate_scene_context(blocks: list[NormalizedBlock]) -> None:
 
 
 def _annotate_continuation_context(
-    blocks: list[NormalizedBlock], video_cue_re: re.Pattern[str] = _VIDEO_CUE_KEYWORD_RE
+    blocks: list[NormalizedBlock],
+    video_cue_re: re.Pattern[str],
+    weak_technical_uids: set[str],
 ) -> None:
     previous: NormalizedBlock | None = None
     # Last sync block, kept alive only across bare splice markers.
@@ -2046,9 +2062,18 @@ def _annotate_continuation_context(
             continue
         if (
             previous is not None
-            and block.type == BlockType.UNKNOWN.value
             and not block.original_label
             and previous.type == BlockType.SYNC.value
+            and (
+                block.type == BlockType.UNKNOWN.value
+                or (
+                    block.uid in weak_technical_uids
+                    and previous.speaker
+                    and not previous.label_only
+                    and not previous.original_text.rstrip().endswith((".", "!", "?", "…", "»", '"'))
+                    and re.match(r"^[a-zа-яё]", block.original_text.lstrip())
+                )
+            )
             and (
                 _looks_like_sync_continuation(block.original_text, previous.original_text)
                 # A label-only carrier ("Синх Сторожевой") is immediately
@@ -2205,8 +2230,16 @@ def _is_splice_marker(text: str) -> bool:
     return bool(_SPLICE_MARKER_RE.match(text))
 
 
+_SYNC_QUOTE_INTRO = re.compile(
+    r"\b(?:говорит|говорил[аи]?|сказал[аи]?|спросил[аи]?|ответил[аи]?)\s*:\s*$",
+    re.IGNORECASE,
+)
+
+
 def _looks_like_sync_continuation(text: str, previous_text: str = "") -> bool:
     stripped = text.lstrip()
+    if stripped.startswith(("«", "„", "“", '"')):
+        return bool(_SYNC_QUOTE_INTRO.search(previous_text))
     if re.match(r"^И(?:\s|$)", stripped):
         previous = previous_text.rstrip()
         complete_quote = bool(re.search(r"[»”\"](?:[.!?])?$", previous))
@@ -3144,8 +3177,10 @@ def _split_label(
             _SYNC_LABEL_METADATA.match(candidate) or _SYNC_NAME_ONLY_LABEL.match(candidate)
         ) and _looks_like_plausible_sync_credit(candidate):
             return candidate, timecoded_speaker.group(2).strip()
-    generic = re.match(r"^\s*([^:\n]{1,60}?)\s*:\s*(.+)$", text, flags=re.DOTALL)
-    if generic:
+    generic = re.match(r"^\s*([^:\n]{1,60}?)\s*(?P<separator>:)\s*(.+)$", text, flags=re.DOTALL)
+    if generic and not any(
+        span.start <= generic.start("separator") < span.end for span in find_timecodes(text)
+    ):
         candidate = generic.group(1).strip()
         candidate_words = re.findall(r"[^\W\d_]+", candidate.casefold().replace("ё", "е"))
         candidate_head, _, candidate_role = candidate.partition(",")
@@ -3167,7 +3202,7 @@ def _split_label(
             and not any(is_non_person_word(word) for word in candidate_words)
             and not is_prose_speaker_label(candidate)
         ):
-            return candidate, generic.group(2).strip()
+            return candidate, generic.group(3).strip()
     bare_speaker = _BARE_SPEAKER_PREFIX.match(text)
     if bare_speaker:
         content = bare_speaker.group("content").strip()
@@ -3217,6 +3252,8 @@ def _classify_by_rules(
     in_scene: bool = False,
     known_speakers: frozenset[str] | None = None,
     after_zk: bool = False,
+    *,
+    weak_technical_uids: set[str],
 ) -> None:
     marker = normalize_marker(block.original_label)
     stripped = _structural_text(block.original_text).strip()
@@ -3353,6 +3390,8 @@ def _classify_by_rules(
                 block.warnings.append(SECTION_HEADING_WARNING)
             if stripped.endswith(".") or _CAPS_CUE_VERB_RE.search(stripped):
                 block.warnings.append(EDITORIAL_CUE_CAPS_WARNING)
+        if not _EDITORIAL_VOICEOVER_CUE.match(stripped):
+            weak_technical_uids.add(block.uid)
         return
     _label, content = _split_label(block.original_text, known_speakers, after_zk)
     sync_content = _SYNC_CONTINUATION_NOTE.sub("", content)
@@ -3416,6 +3455,8 @@ def _classify_by_rules(
         or not block.original_label
     ) and _looks_like_video_cue(stripped, video_cue_re):
         _apply_type(block, BlockType.TECHNICAL.value, DecisionSource.BUILTIN_RULE.value, 1.0)
+        if not re.match(r"^(?:планы?|портреты)\b", stripped, flags=re.IGNORECASE):
+            weak_technical_uids.add(block.uid)
     elif (
         block.order == 1
         and not block.original_label
