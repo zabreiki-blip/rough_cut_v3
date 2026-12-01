@@ -282,6 +282,53 @@ def test_voiceover_with_mid_sentence_timecode_after_sync_does_not_inherit_speake
     assert not blocks[1]["speaker"]
 
 
+def test_timecode_colons_do_not_break_a_sync_continuation(tmp_path: Path) -> None:
+    source = tmp_path / "scenario.txt"
+    source.write_text(
+        "ИВАН ПЕТРОВ: 00:11:00 Влад приехал в наше\n"
+        "подразделение. 00:15:01 Мы могли посмотреть новую\n"
+        "машину. 00:16:07 Все были на месте.\n",
+        encoding="utf-8",
+    )
+    blocks = generate_normalization(
+        source,
+        tmp_path / "normalized.json",
+        memory_path=tmp_path / "memory.sqlite3",
+        use_llm=False,
+    )["blocks"]
+
+    assert [block["speaker"] for block in blocks] == ["ИВАН ПЕТРОВ"] * 3
+    assert [block["original_label"] for block in blocks[1:]] == ["", ""]
+    assert [block["sync_fragments"][-1]["timecode_start"] for block in blocks[1:]] == [
+        "00:15:01",
+        "00:16:07",
+    ]
+
+
+def test_unfinished_sync_keeps_spoken_words_that_resemble_cues(tmp_path: Path) -> None:
+    source = tmp_path / "scenario.txt"
+    source.write_text(
+        "ИВАН ПЕТРОВ: 00:02:01 В фильме я играл\n"
+        "начальника. А ему хотелось в кадр, ну,\n"
+        "преувеличиваю, отстреливаться из самолёта... Там было\n"
+        "написано, что это должен был делать я. Он говорит:\n"
+        "«Можно это я сделаю?». Ну ладно, пусть стреляет...\n"
+        "Кадры с кукурузником\n",
+        encoding="utf-8",
+    )
+    result = generate_normalization(
+        source,
+        tmp_path / "normalized.json",
+        memory_path=tmp_path / "memory.sqlite3",
+        use_llm=False,
+    )
+    blocks = result["blocks"]
+    assert [block["type"] for block in blocks] == ["sync"] * 5 + ["technical"]
+    assert [block["speaker"] for block in blocks[:5]] == ["ИВАН ПЕТРОВ"] * 5
+    assert not any(block["text_for_tts"] for block in blocks)
+    assert validate_for_confirmation(result) == []
+
+
 def test_llm_sync_suggestion_without_signal_is_downgraded(tmp_path: Path) -> None:
     source = tmp_path / "scenario.txt"
     source.write_text(
