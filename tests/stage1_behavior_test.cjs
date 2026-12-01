@@ -2118,6 +2118,52 @@ const cardsOf = (ids) => ids.normalization_blocks.children.filter((item) => item
 const cardFor = (ids, uid) => cardsOf(ids).filter((item) => item.dataset.uid === uid).pop();
 const issueOf = (code, order, message, severity = "error", uid = "a") => ({ code, uid, order, message, severity });
 
+async function testDraftValidationAndSharedSpeaker({ state, normalization }) {
+  const { ids, appState } = state;
+  const h = normalizationRaceHarness({ state });
+  try {
+    const blocks = [
+      { uid: "a", order: 1, type: "sync", original_label: "СНХ", original_text: "СНХ-АЛИАС 00:03:01 Первый ответ." },
+      { uid: "b", order: 2, type: "sync", original_label: "СНХ", original_text: "СНХ-АЛИАС 00:03:02 Второй ответ." },
+      { uid: "c", order: 3, type: "sync", original_label: "СНХ", original_text: "СНХ-ДРУГОЙ 00:03:03 Третий ответ." },
+      { uid: "d", order: 4, type: "sync", original_label: "СНХ", original_text: "СНХ-АЛИАС 00:03:04 Ответ.", speaker: "Задан вручную" },
+    ];
+    const issues = blocks.slice(0, 3).map(({ order, uid }) => issueOf("sync_no_speaker", order, "Missing speaker", "error", uid));
+    globalThis.fetch = async (_url, options) => {
+      if (options.method === "PUT") {
+        const payload = JSON.parse(options.body);
+        return h.jsonResponse({ ok: true, result: { revision: 2, status: "draft", blocks: payload.blocks, validation: [issues[2]] } });
+      }
+      return h.jsonResponse({ ok: true, result: { revision: 1, status: "draft", blocks, validation: issues } });
+    };
+    await normalization.loadNormalization(false);
+    const panel = ids.normalization_confirm_summary;
+    assert.strictEqual(panel.hidden, false);
+    assert.strictEqual(panel.dataset.state, "blocked");
+    assert.strictEqual((panel.innerHTML.match(/У синхрона не указан спикер/g) || []).length, 1);
+    assert.ok(panel.innerHTML.includes('data-goto-uid="a"') && panel.innerHTML.includes('data-goto-uid="c"'));
+    assert.ok(panel.innerHTML.includes('data-speaker-label="СНХ-АЛИАС"'));
+    assert.ok(!panel.innerHTML.includes('data-speaker-label="СНХ-ДРУГОЙ"'));
+    const submit = (value) => panel.dispatch("submit", {
+      preventDefault() {},
+      target: { dataset: { speakerLabel: "СНХ-АЛИАС" }, querySelector: () => ({ value }) },
+    });
+    submit(" ");
+    assert.strictEqual(appState.normalizationDirty, false);
+    submit(" Имя Фамилия ");
+    assert.deepStrictEqual(appState.normalization.blocks.map((block) => block.speaker), [
+      "Имя Фамилия", "Имя Фамилия", undefined, "Задан вручную",
+    ]);
+    assert.strictEqual(appState.normalizationDirty, true);
+    await normalization.saveNormalization();
+    assert.strictEqual(panel.dataset.state, "blocked");
+    assert.ok(panel.innerHTML.includes('data-goto-uid="c"'));
+    assert.ok(!panel.innerHTML.includes('data-goto-uid="a"'));
+  } finally {
+    h.restore();
+  }
+}
+
 // Plan section 6: preview summary before confirm, blocking issues never reach /confirm.
 async function testConfirmPreviewSummaryAndBlocking({ state, normalization, core }) {
   const { ids, appState } = state;
@@ -2213,6 +2259,9 @@ async function testConfirmRejectedShowsRussianReasons({ state, normalization, co
     assert.ok(reasonFor("speaker_not_a_person").includes("Закадр") && reasonFor("speaker_not_a_person").includes("если это закадровый текст"));
     assert.ok(reasonFor("sync_source_note").includes("Технический") && reasonFor("sync_source_note").includes("речь"));
     assert.ok(reasonFor("montage_note_in_tts").includes("Технический") && reasonFor("montage_note_in_tts").includes("текст для TTS"));
+    const capsWarning = normalization.describeIssue(issueOf("montage_note_in_tts", 1, "caps narration", "warning"));
+    assert.ok(capsWarning.includes("прописными") && capsWarning.includes("проверьте"), capsWarning);
+    assert.ok(!capsWarning.includes("смените тип"), capsWarning);
 
     globalThis.fetch = async (url) => {
       const target = String(url);
@@ -2668,9 +2717,28 @@ async function testRecordedAutodetectNotice({ state }) {
       now += 60000;
       await rv.scanRecordedInbox({ now: () => now });
       assert.strictEqual(scans(), 2);
+
+      // Stale-draft banner appears when draft_stale=true and disappears after re-alignment.
+      rv.setRecordedState(rvFixture({ draft_stale: true, draft_revision_id: "rev_0002" }));
+      assert.strictEqual(ids.rv_notice.hidden, false);
+      assert.ok(ids.rv_notice.textContent.includes("Разметка относится к другой редакции сценария"), ids.rv_notice.textContent);
+      rv.setRecordedState(rvFixture({ draft_stale: false }));
+      assert.strictEqual(ids.rv_notice.hidden, true);
+      assert.strictEqual(ids.rv_notice.textContent, "");
     } finally {
       window.setTimeout = originalSetTimeout;
     }
+  });
+  await withRvFetch({
+    [`POST ${RV}/jobs/start`]: () => ({ result: { job_id: "job_fast", status: "queued" } }),
+    [`GET ${RV}`]: () => ({ result: rvFixture({ draft_stale: false, job: { id: "job_fast", status: "completed", summary: {} } }) }),
+    "GET /stage1/status": { result: {} },
+  }, async (rv) => {
+    rv.setRecordedState(rvFixture({ draft_stale: true, draft_revision_id: "rev_0002" }));
+    assert.strictEqual(ids.rv_notice.hidden, false);
+    assert.strictEqual(await rv.startAlignment(), true);
+    assert.strictEqual(ids.rv_notice.hidden, true, "stale notice must clear once alignment updates the draft");
+    assert.ok(ids.rv_message.textContent.includes("Сопоставление записи со сценарием завершено"), ids.rv_message.textContent);
   });
 }
 
@@ -3304,6 +3372,7 @@ async function main() {
     ["testNormalizationEditDuringConfirm", () => testNormalizationEditDuringConfirm(modules)],
     ["testNormalizationSaveAcceptsRevisionAfterEdit", () => testNormalizationSaveAcceptsRevisionAfterEdit(modules)],
     ["testApplyStatusSyncsTimelineReady", () => testApplyStatusSyncsTimelineReady(modules)],
+    ["testDraftValidationAndSharedSpeaker", () => testDraftValidationAndSharedSpeaker(modules)],
     ["testConfirmPreviewSummaryAndBlocking", () => testConfirmPreviewSummaryAndBlocking(modules)],
     ["testConfirmRejectedShowsRussianReasons", () => testConfirmRejectedShowsRussianReasons(modules)],
     ["testSyncFragmentEditing", () => testSyncFragmentEditing(modules)],

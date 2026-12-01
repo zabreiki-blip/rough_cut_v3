@@ -16,7 +16,7 @@ let issueFilterEnabled = false;
 let activeIssueUid = "";
 // Block opened by an explicit jump (scene opener, confirmation reason) that may not be an issue itself.
 let jumpedUid = "";
-// Structured reasons from the last confirmation preview / rejected confirm
+// Structured reasons for the last server-validated revision
 // ({code, uid, order, message, severity}); blocking ones keep their block in the review queue.
 let confirmationIssues = [];
 let blockingIssueUids = new Set();
@@ -42,6 +42,7 @@ function keepLocalDraftWithRevision(result) {
   if (appState.normalization.status === "confirmed") appState.normalization.status = "draft";
   appState.normalizationDirty = true;
   appState.normalizationEligible = false;
+  ids.normalization_confirm_summary.dataset.stale = "true";
   renderNormalizationStatus();
   updateActionAvailability();
 }
@@ -56,6 +57,7 @@ export function markNormalizationDirty() {
   appState.normalizationDirty = true;
   appState.normalizationEligible = false;
   if (appState.normalization.status === "confirmed") appState.normalization.status = "draft";
+  ids.normalization_confirm_summary.dataset.stale = "true";
   renderNormalizationStatus();
   updateActionAvailability();
 }
@@ -213,7 +215,9 @@ const issueMessages = {
   editorial_cue_in_voiceover: () => "Закадровый блок содержит монтажную ремарку, а не текст диктора — смените тип на «Технический» или оставьте только текст диктора",
   sync_no_speaker: () => "У синхрона не указан спикер — заполните поле «Спикер»",
   sync_source_note: () => "Текст синхрона похож на техническую пометку об источнике — проверьте текст; если это монтажная пометка, смените тип на «Технический», а если речь — оставьте только слова спикера",
-  montage_note_in_tts: () => "В тексте для TTS, похоже, монтажная пометка — смените тип блока на «Технический» или замените текст для TTS на речь диктора",
+  montage_note_in_tts: (issue) => issue.severity === "warning"
+    ? "Текст для TTS написан прописными буквами — проверьте, что это речь диктора; если это монтажная пометка, выберите тип «Технический»"
+    : "В тексте для TTS, похоже, монтажная пометка — смените тип блока на «Технический» или замените текст для TTS на речь диктора",
   speaker_not_a_person: () => "Указанный спикер не распознан как человек — проверьте поле «Спикер»; если это закадровый текст, выберите тип «Закадр»",
   sync_direction_as_speaker: () => "В поле «Спикер» записана ремарка («читает», «поёт»), а не имя — укажите имя героя, ремарку перенесите в «Заметку»",
   sync_only_credit: () => "Блок содержит только подпись героя без речи — добавьте текст синхрона или удалите блок",
@@ -255,12 +259,65 @@ function issueBlockLabel(issue) {
   return position ? `Блок #${position}` : "Сценарий";
 }
 
-function renderIssueItem(issue) {
+function renderIssueLink(issue) {
   const label = issueBlockLabel(issue);
-  const head = issue.uid
+  return issue.uid
     ? `<button class="btn btn-sm issue-goto" type="button" data-goto-uid="${escaped(issue.uid)}" title="Перейти к блоку">${escaped(label)}</button>`
     : `<strong>${escaped(label)}</strong>`;
-  return `<li>${head} <span>${escaped(describeIssue(issue))}</span></li>`;
+}
+
+function groupIssues(issues) {
+  const groups = new Map();
+  for (const issue of issues) {
+    const message = describeIssue(issue);
+    if (!groups.has(message)) groups.set(message, []);
+    groups.get(message).push(issue);
+  }
+  return groups;
+}
+
+function renderIssueGroups(issues) {
+  return Array.from(groupIssues(issues), ([message, group]) => `
+    <li><span>${escaped(message)}${group.length > 1 ? ` (${group.length})` : ""}</span>
+    <div class="issue-block-links">${group.map(renderIssueLink).join(" ")}</div></li>`).join("");
+}
+
+function speakerCreditLabel(block) {
+  const original = String(block.original_text || "").trim();
+  // The source can carry a more specific signature than the normalized label.
+  const credit = original.match(
+    /^((?:СНХ|СИНХ(?:Р(?:ОН)?)?|SYNC)[\s:.,\-–—]+\p{L}[^\d\n]{0,99}?(?:[-–—]\s*[0-9]{1,3})?)\s+(?=[(\[]?\d{1,2}[:.]\d{2})/iu,
+  );
+  if (credit) return credit[1].trim();
+  const label = String(block.original_label || "").trim();
+  if (!label || /^(?:НОВЫЙ\s+)?(?:СНХ|СИНХ(?:Р(?:ОН)?)?|SYNC)[.:,]*$/i.test(label)) return "";
+  return original.startsWith(label) && /^[\s:.,\-–—]/.test(original.slice(label.length)) ? label : "";
+}
+
+function missingSpeakerGroups() {
+  const missing = new Set(confirmationIssues
+    .filter((issue) => issue.code === "sync_no_speaker" && issue.severity === "error")
+    .map((issue) => issue.uid));
+  const groups = new Map();
+  for (const block of appState.normalization?.blocks || []) {
+    if (!block.uid || !missing.has(block.uid) || (block.type || block.block_type) !== "sync"
+      || String(block.speaker || "").trim()) continue;
+    const label = speakerCreditLabel(block);
+    if (!label) continue;
+    if (!groups.has(label)) groups.set(label, []);
+    groups.get(label).push(block);
+  }
+  return groups;
+}
+
+function renderSpeakerGroups() {
+  return Array.from(missingSpeakerGroups())
+    .filter(([, blocks]) => blocks.length > 1)
+    .map(([label, blocks]) => `<form class="issue-speaker-form" data-speaker-label="${escaped(label)}">
+      <label>Спикер для «${escaped(label)}» (${escaped(blocks.map(issueBlockLabel).join(", "))})
+        <input name="speaker" required></label>
+      <button class="btn btn-sm" type="submit">Заполнить в группе</button>
+    </form>`).join("");
 }
 
 function setConfirmationFeedback(issues) {
@@ -273,28 +330,38 @@ function clearConfirmationFeedback() {
   setConfirmationFeedback([]);
   ids.normalization_confirm_summary.hidden = true;
   ids.normalization_confirm_summary.innerHTML = "";
+  ids.normalization_confirm_summary.dataset.stale = "false";
 }
 
-// Summary shown before the confirm request; a rejected (422) confirm reuses it.
-function renderConfirmationSummary({ ttsCount = null, rejected = false } = {}) {
+function showDraftValidation(doc) {
+  setConfirmationFeedback(doc?.status === "confirmed" ? [] : doc?.validation);
+  if (confirmationIssues.length) renderConfirmationSummary({ draft: true });
+  else clearConfirmationFeedback();
+}
+
+function renderConfirmationSummary({ ttsCount = null, rejected = false, draft = false } = {}) {
   const errors = confirmationIssues.filter((issue) => issue.severity === "error");
   const warnings = confirmationIssues.filter((issue) => issue.severity !== "error");
   const panel = ids.normalization_confirm_summary;
+  const failure = draft ? "" : (rejected ? " — сервер отклонил подтверждение" : " — подтверждение не отправлено");
   const status = errors.length
-    ? `Блокирующих ошибок: <b>${errors.length}</b> — ${rejected ? "сервер отклонил подтверждение" : "подтверждение не отправлено"}.`
+    ? `Блокирующих ошибок: <b>${errors.length}</b>${failure}.`
     : "Блокирующих ошибок нет.";
   panel.dataset.state = errors.length ? "blocked" : "ok";
+  panel.dataset.stale = String(appState.normalizationDirty);
   panel.hidden = false;
-  panel.innerHTML = `<strong>Проверка перед подтверждением</strong>
+  panel.innerHTML = `<strong>${draft ? "Проверка черновика" : "Проверка перед подтверждением"}</strong>
     <div>${ttsCount != null ? `В озвучку пойдёт блоков: <b>${ttsCount}</b>. ` : ""}${status}${warnings.length ? ` Предупреждений: <b>${warnings.length}</b>.` : ""}</div>
-    ${errors.length ? `<ul class="confirm-issue-list">${errors.map(renderIssueItem).join("")}</ul>` : ""}
-    ${warnings.length ? `<details><summary>Предупреждения (${warnings.length})</summary><ul class="confirm-issue-list">${warnings.map(renderIssueItem).join("")}</ul></details>` : ""}
-    <small>Список обновляется при каждой попытке подтверждения.</small>`;
+    ${errors.length ? `<ul class="confirm-issue-list">${renderIssueGroups(errors)}</ul>` : ""}
+    ${renderSpeakerGroups()}
+    ${warnings.length ? `<details><summary>Предупреждения (${warnings.length})</summary><ul class="confirm-issue-list">${renderIssueGroups(warnings)}</ul></details>` : ""}
+    <small class="issue-stale">Показана проверка сохранённой версии. Сохраните правки, чтобы обновить список.</small>`;
 }
 
 function confirmationFailureMessage(prefix) {
   const errors = confirmationIssues.filter((issue) => issue.severity === "error");
-  const reasons = errors.map((issue) => `${issueBlockLabel(issue)}: ${describeIssue(issue)}`);
+  const reasons = Array.from(groupIssues(errors), ([message, group]) =>
+    `${group.map(issueBlockLabel).join(", ")}: ${message}`);
   const count = errors.length;
   return `${prefix}: блокирующих ошибок ${count}. ${reasons.join("; ")}`;
 }
@@ -588,11 +655,12 @@ export async function loadNormalization(quiet) {
     }
     appState.normalization = canonicalDocument(result);
     appState.normalizationDirty = false;
-    clearConfirmationFeedback();
+    showDraftValidation(result);
     renderNormalization();
   } catch (err) {
     if (!quiet && !String(err.message).includes("404")) throw err;
     appState.normalization = null;
+    clearConfirmationFeedback();
     renderNormalization();
   }
 }
@@ -669,7 +737,7 @@ async function generateNormalizationFromSource() {
   appState.normalization = canonicalDocument(state.result);
   appState.normalizationEligible = false;
   appState.normalizationDirty = false;
-  clearConfirmationFeedback();
+  showDraftValidation(state.result);
   renderNormalization();
   toast(`Черновик создан: ${appState.normalization.blocks.length} блоков`, "success");
 }
@@ -689,6 +757,7 @@ export async function saveNormalization() {
   }
   appState.normalization = canonicalDocument(result);
   appState.normalizationDirty = false;
+  showDraftValidation(result);
   renderNormalization();
   toast("Черновик сохранён", "success");
   return appState.normalization;
@@ -1191,6 +1260,19 @@ ids.btn_add_normalization_block.addEventListener("click", () => {
 ids.normalization_confirm_summary.addEventListener("click", (event) => {
   const target = event.target.closest("[data-goto-uid]");
   if (target) goToBlock(target.dataset.gotoUid);
+});
+ids.normalization_confirm_summary.addEventListener("submit", (event) => {
+  const label = event.target.dataset.speakerLabel;
+  if (!label) return;
+  event.preventDefault();
+  const speaker = event.target.querySelector('[name="speaker"]').value.trim();
+  const blocks = missingSpeakerGroups().get(label);
+  if (!speaker || !blocks || blocks.length < 2) return;
+  for (const block of blocks) block.speaker = speaker;
+  markNormalizationDirty();
+  renderConfirmationSummary({ draft: true });
+  renderNormalization();
+  toast(`Спикер указан в блоках: ${blocks.length}. Сохраните черновик.`, "success");
 });
 ids.btn_norm_group_review.addEventListener("click", () => reviewSelectedBlocks());
 ids.btn_norm_group_clear.addEventListener("click", () => {

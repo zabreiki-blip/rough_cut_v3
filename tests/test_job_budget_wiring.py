@@ -158,7 +158,7 @@ def test_normalization_job_passes_budget_and_publishes_snapshot(job_env) -> None
         assert budget is not None
         reservation = budget.reserve_llm_attempt([{"role": "user", "content": "x" * 400}], 900)
         budget.settle(reservation, "0.125")
-        return {"blocks": []}
+        return {"source": "scenario.txt", "source_hash": "test-source", "blocks": []}
 
     with patch.object(api, "generate_normalization", side_effect=fake_generate):
         job = _start_normalization(api.app.test_client(), projects)

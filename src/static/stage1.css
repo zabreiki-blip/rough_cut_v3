@@ -400,6 +400,7 @@ nav { display: grid; gap: 4px; }
 }
 .normalization-confirm-summary[data-state="blocked"] { border-color: rgba(214, 48, 49, .55); }
 .normalization-confirm-summary small { display: block; margin-top: 6px; color: var(--muted); }
+.normalization-confirm-summary:not([data-stale="true"]) .issue-stale { display: none; }
 .normalization-history { margin-bottom: 12px; }
 .normalization-history-list { display: grid; gap: 6px; max-height: 260px; overflow: auto; }
 .history-item {
@@ -413,7 +414,10 @@ nav { display: grid; gap: 4px; }
 .history-diff-list li { padding: 6px 8px; border: 1px solid var(--line); border-radius: var(--radius-sm); }
 .history-diff-line { color: var(--muted); overflow-wrap: anywhere; }
 .confirm-issue-list { margin: 6px 0 0; padding: 0; list-style: none; display: grid; gap: 4px; }
-.confirm-issue-list li { display: flex; align-items: baseline; gap: 8px; }
+.confirm-issue-list li { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; }
+.issue-block-links { display: flex; flex-wrap: wrap; gap: 4px; }
+.issue-speaker-form { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+.issue-speaker-form label { display: grid; gap: 4px; }
 .confirm-issue-list .issue-goto { flex-shrink: 0; }
 .empty-state {
   padding: 32px 16px; text-align: center; border: 1px dashed var(--line-strong);
@@ -1440,7 +1444,8 @@ select { cursor: pointer; }
   overflow-y: auto;
 }
 
-.sync-match-card {
+.sync-match-card,
+.translated-sync-confirmed-card {
   display: grid;
   gap: 8px;
   padding: 12px;

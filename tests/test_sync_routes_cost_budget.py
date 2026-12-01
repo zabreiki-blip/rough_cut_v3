@@ -137,10 +137,11 @@ def test_sync_normalization_over_limit_returns_409_without_http(
 
 def test_sync_normalization_passes_budget(client, monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[Any] = []
+    document = {"source": "scenario.txt", "source_hash": "test-source", "blocks": []}
 
     def fake_generate(input_path, output_path, **kwargs):
         seen.append(kwargs.get("budget"))
-        return {"blocks": []}
+        return document
 
     monkeypatch.setattr(api, "generate_normalization", fake_generate)
     source = _scenario()
@@ -151,7 +152,7 @@ def test_sync_normalization_passes_budget(client, monkeypatch: pytest.MonkeyPatc
     )
 
     assert response.status_code == 200
-    assert response.get_json()["result"] == {"blocks": []}
+    assert response.get_json()["result"] == {**document, "validation": []}
     assert isinstance(seen[0], CostBudget)
 
 
