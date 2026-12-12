@@ -259,7 +259,7 @@ def test_scan_accepts_audio_only_media(tmp_path: Path, extension: str) -> None:
             stdout=json.dumps(
                 {
                     "format": {"duration": "42.25"},
-                    "streams": [{"codec_type": "audio"}],
+                    "streams": [{"codec_type": "audio", "channels": 1}],
                 }
             ),
             stderr="",
@@ -271,5 +271,6 @@ def test_scan_accepts_audio_only_media(tmp_path: Path, extension: str) -> None:
     assert source["duration_sec"] == 42.25
     assert source["media_kind"] == "audio"
     assert source["has_audio"] is True
+    assert source["audio_channels"] == 1
     assert source["fps"] is None
     assert source["width"] is None

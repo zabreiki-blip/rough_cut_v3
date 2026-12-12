@@ -3,10 +3,12 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import nullcontext
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -22,7 +24,7 @@ from job_runtime import trim_terminal_jobs
 from stage2.assembly_plan import build_assembly_plan, plan_to_report, validate_plan_complete
 from stage3 import builds as stage3_builds
 from stage3.media_catalog import MEDIA_EXTENSIONS, MediaCatalogError, scan_media_directory
-from stage3.nested_xml import build_nested_xml
+from stage3.nested_xml import MediaSource, build_nested_xml
 from stage3.source_mapping import map_catalog_to_timeline, normalize_source_identity
 from stage_common import (
     TIMELINE_MATCHES_CHANGED_ERROR,
@@ -48,6 +50,20 @@ class Stage3OperationError(RuntimeError):
     def __init__(self, message: str, status_code: int = 400) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+class MediaFpsConflict(Stage3OperationError):
+    error_code = "media_fps_conflict"
+
+    def __init__(self, conflicts: list[dict]) -> None:
+        self.conflicts = conflicts
+        used = ", ".join(
+            f"{item['path']} ({item['media_fps'] or 'неизвестно'} fps, "
+            f"таймлайн {item['timeline_fps']} fps)"
+            for item in conflicts
+            if item["used"]
+        )
+        super().__init__(f"Несовместимая частота кадров используемых просмотровок: {used}", 409)
 
 
 class AssemblyIncompleteError(Stage3OperationError):
@@ -126,12 +142,11 @@ def _host_catalog(catalog: dict, *, project: str, project_root: Path) -> dict:
                 project=project,
                 project_root=project_root,
             )
-            if source.get("placeholder_path"):
-                source["placeholder_path"] = _host_path(
-                    str(source["placeholder_path"]),
-                    project=project,
-                    project_root=project_root,
-                )
+            for key in ("placeholder_path", "external_audio_path"):
+                if source.get(key):
+                    source[key] = _host_path(
+                        str(source[key]), project=project, project_root=project_root
+                    )
     return result
 
 
@@ -208,6 +223,17 @@ def _timeline_catalog(catalog: dict) -> dict:
                 str(item.get("relative_path") or "").casefold(),
             ),
         )
+        if (
+            visual is not None
+            and Path(str(audio["relative_path"])).suffix.lower() == ".wav"
+            and audio.get("has_audio") is not False
+            and audio.get("container_path")
+        ):
+            visual.update(
+                external_audio_path=audio["container_path"],
+                external_audio_duration_sec=audio.get("duration_sec"),
+                external_audio_channels=audio.get("audio_channels"),
+            )
         logical_sources.append(visual or audio)
     result["sources"] = logical_sources
     return result
@@ -550,6 +576,50 @@ def _plan_with_mapping(
     return mapping, host_catalog, host_timeline, plan
 
 
+def _preflight_export_catalog(
+    timeline: dict, host_catalog: dict, mapped_catalog: dict[str, object], plan: dict
+) -> tuple[dict[str, object], list[dict]]:
+    """Report incompatible viewings and omit those absent from the edit."""
+    fps = int(timeline.get("fps", 25))
+    used_ids = {
+        str(item["source"]["source_id"])
+        for item in plan["items"]
+        if item["status"] == "ready"
+        and item["type"] in {"snh", "host", "life"}
+        and item["timeline"]["duration_sec"] > 0
+    }
+    entries: dict[str, object] = {
+        str(source["source_id"]): source
+        for source in host_catalog.get("sources", [])
+        if isinstance(source, dict) and source.get("source_id")
+    }
+    entries.update(mapped_catalog)
+    parsed = {
+        source_id: MediaSource.from_value(source_id, entry) for source_id, entry in entries.items()
+    }
+    used_paths = {parsed[source_id].path for source_id in used_ids.intersection(parsed)}
+    export_catalog: dict[str, object] = {}
+    conflicts: dict[str, dict] = {}
+    for source_id, source in parsed.items():
+        entry = entries[source_id]
+        unknown_fps = isinstance(entry, dict) and "fps" in entry and entry["fps"] is None
+        if not source.has_video:
+            # The synthetic viewing of an audio-only file uses the timeline's timebase.
+            export_catalog[source_id] = replace(source, fps=fps)
+        elif not unknown_fps and math.isfinite(source.fps) and source.fps == fps:
+            export_catalog[source_id] = entry
+        else:
+            path = source.path or source_id
+            measured = source.fps if not unknown_fps and math.isfinite(source.fps) else None
+            conflicts[path] = {
+                "path": path,
+                "media_fps": measured,
+                "timeline_fps": fps,
+                "used": source_id in used_ids or source.path in used_paths,
+            }
+    return export_catalog, [conflicts[path] for path in sorted(conflicts)]
+
+
 def _perform_prepare(
     project: str, services: ModuleType, *, progress=None, mode: str = "draft"
 ) -> dict:
@@ -597,6 +667,7 @@ def _perform_prepare(
             "download_url": f"/stage2/export/xml?project={project}",
             "media_count": 0,
             "audio_count": 0,
+            "fps_conflicts": [],
             "mapped_source_ids": [],
             "unmapped_source_ids": [],
             **plan_to_report(build_assembly_plan(timeline_data)),
@@ -615,6 +686,11 @@ def _perform_prepare(
     mapping, host_catalog, host_timeline, plan = _plan_with_mapping(
         project, services, paths, timeline_data, logical_catalog
     )
+    export_catalog, fps_conflicts = _preflight_export_catalog(
+        host_timeline, host_catalog, mapping.catalog, plan
+    )
+    if any(item["used"] for item in fps_conflicts):
+        raise MediaFpsConflict(fps_conflicts)
     resolve = _container_resolver(project, paths["root"])
     blockers = validate_plan_complete(
         plan,
@@ -628,12 +704,6 @@ def _perform_prepare(
         # available without side effects through GET /stage3/plan.
         raise AssemblyIncompleteError(blockers, plan["summary"])
     placeholder_report = plan_to_report(plan)
-    export_catalog: dict[str, object] = {
-        str(source["source_id"]): source
-        for source in host_catalog.get("sources", [])
-        if isinstance(source, dict) and source.get("source_id")
-    }
-    export_catalog.update(mapping.catalog)
     if progress:
         progress(80, "Генерация nested XML")
     xml_text = build_nested_xml(host_timeline, export_catalog, plan=plan, path_resolver=resolve)
@@ -703,7 +773,11 @@ def _perform_prepare(
         "blocker_count": len(blockers),
         "filename": filename,
         "download_url": f"/stage3/export/xml?project={project}&build_id={build_id}",
-        "media_count": len(host_catalog.get("sources", [])),
+        "media_count": sum(
+            str(item.get("source_id") or "") in export_catalog
+            for item in host_catalog.get("sources", [])
+        ),
+        "fps_conflicts": fps_conflicts,
         "audio_count": sum(
             1
             for item in catalog.get("sources", [])
@@ -724,8 +798,8 @@ def _compute_plan(
     timeline_data: dict,
     *,
     media_catalog: dict | None = None,
-) -> tuple[dict, list[dict]]:
-    """Assembly plan and completeness blockers of ``timeline_data`` (writes nothing).
+) -> tuple[dict, list[dict], list[dict]]:
+    """Assembly plan, completeness blockers and FPS conflicts (writes nothing).
 
     It reuses the prepare mapping on the cached ffprobe catalog and skips only the audio
     placeholder cards, which are PNG side effects that do not influence the mapping.  Pass
@@ -735,9 +809,13 @@ def _compute_plan(
     if media_catalog is None:
         media_catalog = _scan_project_media(project, paths, services)
     logical_catalog = _timeline_catalog(media_catalog)
+    fps_conflicts: list[dict] = []
     if logical_catalog.get("sources"):
-        mapping, _host_catalog_, _host_timeline, plan = _plan_with_mapping(
+        mapping, host_catalog, host_timeline, plan = _plan_with_mapping(
             project, services, paths, timeline_data, logical_catalog
+        )
+        _, fps_conflicts = _preflight_export_catalog(
+            host_timeline, host_catalog, mapping.catalog, plan
         )
         resolve = _container_resolver(project, paths["root"])
         blockers = validate_plan_complete(
@@ -755,7 +833,7 @@ def _compute_plan(
         blockers = validate_plan_complete(
             plan, path_exists=lambda p: os.path.exists(resolve(p)), path_resolver=resolve
         )
-    return plan, blockers
+    return plan, blockers, fps_conflicts
 
 
 def _perform_plan_check(project: str, services: ModuleType) -> dict:
@@ -763,12 +841,13 @@ def _perform_plan_check(project: str, services: ModuleType) -> dict:
 
     paths = services._ensure_project(project)
     _timeline_bytes, timeline_data = _load_current_timeline(project, services, paths)
-    plan, blockers = _compute_plan(project, services, paths, timeline_data)
+    plan, blockers, fps_conflicts = _compute_plan(project, services, paths, timeline_data)
     return {
         "project": project,
         "summary": plan["summary"],
-        "complete_ready": not blockers,
+        "complete_ready": not blockers and not any(item["used"] for item in fps_conflicts),
         "blockers": blockers,
+        "fps_conflicts": fps_conflicts,
     }
 
 
@@ -1026,6 +1105,21 @@ def _run_job(
             ),
             finished_at=_now_iso(),
         )
+    except MediaFpsConflict as exc:
+        _update_job(
+            job_id,
+            jobs,
+            jobs_lock,
+            services,
+            status="failed",
+            error=str(exc),
+            error_code=exc.error_code,
+            error_status=exc.status_code,
+            http_status=exc.status_code,
+            message=str(exc),
+            fps_conflicts=exc.conflicts,
+            finished_at=_now_iso(),
+        )
     except AssemblyIncompleteError as exc:
         _update_job(
             job_id,
@@ -1184,12 +1278,7 @@ def _current_timeline_inputs(project: str, services: ModuleType, paths: dict) ->
             return None
     except (OSError, ValueError, AttributeError):
         return None
-    return {
-        "scenario_revision_id": str(timeline_data.get("scenario_revision_id") or ""),
-        "normalization_revision": timeline_data.get("normalization_revision"),
-        "timeline_sha256": hashlib.sha256(timeline_bytes).hexdigest(),
-        "sync_matches_fingerprint": str(timeline_data.get("sync_matches_fingerprint") or ""),
-    }
+    return _timeline_inputs(timeline_bytes, timeline_data)
 
 
 def _read_only_confirmed_normalization(project: str, services: ModuleType) -> tuple:
@@ -1221,6 +1310,7 @@ def _timeline_inputs(timeline_bytes: bytes, timeline_data: dict) -> dict:
         "normalization_revision": timeline_data.get("normalization_revision"),
         "timeline_sha256": hashlib.sha256(timeline_bytes).hexdigest(),
         "sync_matches_fingerprint": str(timeline_data.get("sync_matches_fingerprint") or ""),
+        "settings_sha256": stage3_builds.export_settings_sha256(timeline_data),
     }
 
 
@@ -1383,10 +1473,17 @@ def _perform_status(project: str, jobs: dict, jobs_lock, services: ModuleType) -
     else:
         try:
             catalog = _scan_project_media(project, paths, services, cache_only=True)
-            plan, blockers = _compute_plan(
+            plan, blockers, fps_conflicts = _compute_plan(
                 project, services, paths, live["data"], media_catalog=catalog
             )
             assembly = _assembly_view(plan, blockers, int(catalog.get("uncached_files") or 0))
+            assembly["fps_conflicts"] = fps_conflicts
+            if any(item["used"] for item in fps_conflicts):
+                assembly.update(
+                    level="error",
+                    reason=MediaFpsConflict.error_code,
+                    message=str(MediaFpsConflict(fps_conflicts)),
+                )
         except Exception as exc:
             # The plan is the only dimension that may fail without hiding the other two.
             _logger.exception("Stage 3 status: plan for %s failed", project)
@@ -1557,6 +1654,15 @@ def register_stage3_routes(app: Flask, services: ModuleType) -> None:
                 return gate
             with _project_transition(project, services):
                 result = _perform_prepare(project, services, mode=mode)
+        except MediaFpsConflict as exc:
+            return jsonify(
+                {
+                    "ok": False,
+                    "error": str(exc),
+                    "error_code": exc.error_code,
+                    "fps_conflicts": exc.conflicts,
+                }
+            ), exc.status_code
         except AssemblyIncompleteError as exc:
             return jsonify({"ok": False, **exc.payload()}), exc.status_code
         except stage3_builds.BuildInvariantError as exc:
