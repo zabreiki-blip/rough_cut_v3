@@ -45,6 +45,24 @@ class TtsCoordinationTests(unittest.TestCase):
     def _job_payload(self) -> dict:
         return {"project": "demo", "dry_run": True}
 
+    def test_project_dashboard_offers_updated_tts_catalog(self) -> None:
+        with patch.dict("os.environ", {"OPENROUTER_TTS_MODEL": "microsoft/mai-voice-2"}):
+            response = self.client.get("/project/demo")
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        for slug in (
+            "microsoft/mai-voice-2.1",
+            "microsoft/mai-voice-2.1-flash",
+            "google/gemini-3.8-flash-tts",
+            "google/gemini-3.8-flash-lite-tts",
+            "qwen/qwen-audio-3.1-tts-flash",
+            "heygen/heygen-voice-1-turbo",
+            "heygen/heygen-voice-1-turbo:free",
+        ):
+            self.assertIn(f'<option value="{slug}"', html)
+        self.assertNotIn('<option value="microsoft/mai-voice-2"', html)
+        self.assertNotIn('<option value="google/gemini-3.1-flash-tts-preview"', html)
+
     def test_queued_job_reserves_project_atomically(self) -> None:
         with (
             patch.object(api_module, "_normalization_required", return_value=None),
@@ -185,7 +203,7 @@ class TtsCoordinationTests(unittest.TestCase):
         self.assertEqual(job["prepared_path"], str(prepared))
         self.assertEqual(job["speaker_dir"], str(speaker))
         self.assertEqual(job["provider"], "openrouter")
-        self.assertEqual(job["tts_model"], "google/gemini-3.1-flash-tts-preview")
+        self.assertEqual(job["tts_model"], "google/gemini-3.8-flash-tts")
         self.assertEqual(job["tts_style"], "Серьёзное документальное кино")
         self.assertEqual(job["voice"], "Aoede")
         self.assertEqual(job["gender"], "female")

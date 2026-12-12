@@ -37,9 +37,8 @@ def test_tts_style_degradation_is_surfaced_in_live_panel() -> None:
 
 def test_tts_menu_uses_openrouter_models_and_style_direction() -> None:
     assert '<option value="gemini"' not in PROJECT_HTML
-    assert "OpenRouter · MAI-Voice-2" in PROJECT_HTML
-    assert "Gemini 2.5 Flash TTS" not in PROJECT_HTML
-    assert "OpenRouter · Gemini 3.1 Flash TTS" in PROJECT_HTML
+    assert "for model in defaults.tts_models" in PROJECT_HTML
+    assert 'data-style="{{ model.style }}"' in PROJECT_HTML
     assert 'id="tts_style"' in PROJECT_HTML
     assert "tts_model: f.tts_model || null" in STAGE1_JS
     assert "tts_style: f.tts_style" in STAGE1_JS

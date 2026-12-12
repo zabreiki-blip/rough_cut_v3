@@ -3,6 +3,8 @@ import os
 from decimal import Decimal, InvalidOperation
 from collections.abc import Mapping
 
+DEFAULT_OPENROUTER_TTS_MODEL = "microsoft/mai-voice-2.1"
+
 
 @dataclass
 class Settings:
@@ -185,16 +187,16 @@ def get_settings() -> Settings:
         ).strip(),
         openrouter_tts_model=os.getenv(
             "OPENROUTER_TTS_MODEL",
-            "microsoft/mai-voice-2",
+            DEFAULT_OPENROUTER_TTS_MODEL,
         ).strip(),
-        openrouter_tts_voice=os.getenv("OPENROUTER_TTS_VOICE", "ru-RU-Masha:MAI-Voice-2").strip(),
+        openrouter_tts_voice=os.getenv("OPENROUTER_TTS_VOICE", "ru-RU-Masha:MAI-Voice-2.1").strip(),
         openrouter_tts_voice_female=os.getenv(
             "OPENROUTER_TTS_VOICE_FEMALE",
-            "ru-RU-Masha:MAI-Voice-2",
+            "ru-RU-Masha:MAI-Voice-2.1",
         ).strip(),
         openrouter_tts_voice_male=os.getenv(
             "OPENROUTER_TTS_VOICE_MALE",
-            "ru-RU-Lev:MAI-Voice-2",
+            "ru-RU-Lev:MAI-Voice-2.1",
         ).strip(),
         openrouter_tts_sample_rate=sample_rate,
         openrouter_gemini_tts_voice=os.getenv("OPENROUTER_GEMINI_TTS_VOICE", "Aoede").strip(),

@@ -9,6 +9,12 @@ import unicodedata
 
 from flask import Flask, abort, jsonify, render_template, request, send_from_directory
 
+from stage1.config import DEFAULT_OPENROUTER_TTS_MODEL
+from stage1.tts_models import (
+    OPENROUTER_TTS_MODEL_ALIASES,
+    OPENROUTER_TTS_MODELS,
+    normalize_openrouter_tts_model,
+)
 from stage2.cloud_asr import CloudAudioAsrAdapter
 from stage2.whisper_runner import available_backends
 
@@ -409,6 +415,10 @@ def register_core_routes(app: Flask, services: ModuleType) -> None:
 
         input_files = services._discover_input_files(paths["input"], project)
         active_input = _active_revision_input_path(paths, input_files)
+        try:
+            tts_model = normalize_openrouter_tts_model(None, settings.openrouter_tts_model)
+        except ValueError:
+            tts_model = DEFAULT_OPENROUTER_TTS_MODEL
         defaults = {
             "project": project,
             "input_path": (active_input or f"projects/{project}/input/scenario.docx"),
@@ -420,7 +430,12 @@ def register_core_routes(app: Flask, services: ModuleType) -> None:
             "speaker_dir": f"projects/{project}/speaker",
             "manifest_path": f"projects/{project}/speaker/manifest.json",
             "provider": settings.tts_provider,
-            "tts_model": settings.openrouter_tts_model,
+            "tts_model": tts_model,
+            "tts_models": [
+                {"id": model, "label": spec.label, "style": spec.style}
+                for model, spec in OPENROUTER_TTS_MODELS.items()
+            ],
+            "tts_model_aliases": OPENROUTER_TTS_MODEL_ALIASES,
             "gender": settings.tts_gender,
         }
         return render_template("project.html", defaults=defaults, status=status)

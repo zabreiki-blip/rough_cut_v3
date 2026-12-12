@@ -17,6 +17,7 @@ from stage1.gemini_tts import (
     _is_valid_wav,
     _is_retryable_tts_error,
     _pick_voice,
+    normalize_openrouter_tts_model,
     _synthesis_fingerprint,
     _synthesize_openrouter_wav,
     _synthesize_with_retry,
@@ -48,7 +49,7 @@ class TtsErrorClassificationTests(unittest.TestCase):
 
 
 class OpenRouterTtsTests(unittest.TestCase):
-    def test_gemini_31_uses_openrouter_voice_configuration(self) -> None:
+    def test_gemini_38_uses_openrouter_voice_configuration(self) -> None:
         settings = SimpleNamespace(
             tts_gender="female",
             openrouter_gemini_tts_voice="Default",
@@ -61,10 +62,79 @@ class OpenRouterTtsTests(unittest.TestCase):
             "openrouter",
             None,
             "male",
-            "google/gemini-3.1-flash-tts-preview",
+            "google/gemini-3.8-flash-tts",
         )
 
         self.assertEqual((voice, gender), ("Configured male", "male"))
+
+    def test_retired_models_resolve_to_supported_replacements(self) -> None:
+        self.assertEqual(
+            normalize_openrouter_tts_model(None, "microsoft/mai-voice-2"),
+            "microsoft/mai-voice-2.1",
+        )
+        self.assertEqual(
+            normalize_openrouter_tts_model("google/gemini-3.1-flash-tts-preview", ""),
+            "google/gemini-3.8-flash-tts",
+        )
+
+    def test_mai_flash_updates_suffix_on_saved_voice(self) -> None:
+        voice, gender = _pick_voice(
+            SimpleNamespace(tts_gender="female"),
+            "openrouter",
+            "ru-RU-Lev:MAI-Voice-2",
+            "male",
+            "microsoft/mai-voice-2.1-flash",
+        )
+        self.assertEqual((voice, gender), ("ru-RU-Lev:MAI-Voice-2.1-Flash", "male"))
+
+    def test_heygen_free_keeps_pcm_at_native_rate(self) -> None:
+        import io
+
+        response = SimpleNamespace(
+            status_code=200, content=bytes(88200), headers={}, close=lambda: None
+        )
+        settings = SimpleNamespace(
+            openrouter_api_key="key",
+            openrouter_base_url="https://example.invalid",
+            openrouter_tts_sample_rate=24000,
+        )
+        with patch.dict(sys.modules, {"requests": SimpleNamespace(post=lambda *a, **k: response)}):
+            audio = _synthesize_openrouter_wav(
+                "Тест", settings, "nadine", tts_model="heygen/heygen-voice-1-turbo:free"
+            )
+        with wave.open(io.BytesIO(audio), "rb") as wav:
+            self.assertEqual(wav.getframerate(), 44100)
+            self.assertEqual(wav.getnframes(), 44100)
+
+    def test_qwen_uses_provider_voice_and_decodes_mp3(self) -> None:
+        settings = SimpleNamespace(
+            openrouter_api_key="key",
+            openrouter_base_url="https://example.invalid",
+            openrouter_tts_sample_rate=24000,
+            tts_gender="female",
+        )
+        model = "qwen/qwen-audio-3.1-tts-flash"
+        voice, _ = _pick_voice(settings, "openrouter", None, None, model)
+        response = SimpleNamespace(
+            status_code=200, content=b"mp3", headers={}, close=lambda: None
+        )
+        requests = SimpleNamespace(post=unittest.mock.Mock(return_value=response))
+        with (
+            patch.dict(sys.modules, {"requests": requests}),
+            patch("stage1.gemini_tts._decode_openrouter_mp3", return_value=b"\0\0") as decode,
+        ):
+            wav = _synthesize_openrouter_wav(
+                "Тест", settings, voice, tts_model=model, tts_style="Спокойно"
+            )
+        self.assertEqual(requests.post.call_args.kwargs["json"], {
+            "model": model,
+            "input": "Тест",
+            "voice": "qwen-audio-3.1-tts-flash-veter_ru",
+            "response_format": "mp3",
+            "instructions": "Спокойно",
+        })
+        decode.assert_called_once_with(b"mp3", 24000)
+        self.assertTrue(wav.startswith(b"RIFF"))
 
     def test_dedicated_tts_endpoint_wraps_pcm_and_closes_response(self) -> None:
         class Response:
@@ -122,15 +192,13 @@ class OpenRouterTtsTests(unittest.TestCase):
                 "Текст ролика",
                 settings,
                 "Aoede",
-                tts_model="google/gemini-3.1-flash-tts-preview",
+                tts_model="google/gemini-3.8-flash-tts",
                 tts_style="Серьёзное документальное кино",
             )
 
-        self.assertEqual(captured["model"], "google/gemini-3.1-flash-tts-preview")
-        self.assertIn("# DIRECTOR'S NOTES", captured["input"])
-        self.assertIn("Серьёзное документальное кино", captured["input"])
-        self.assertIn("# TRANSCRIPT\nТекст ролика", captured["input"])
-        self.assertIn("Read the TRANSCRIPT aloud verbatim", captured["input"])
+        self.assertEqual(captured["model"], "google/gemini-3.8-flash-tts")
+        self.assertEqual(captured["input"], "Текст ролика")
+        self.assertEqual(captured["instructions"], "Серьёзное документальное кино")
 
     def test_empty_gemini_audio_retries_with_plain_transcript(self) -> None:
         calls = []
@@ -157,7 +225,7 @@ class OpenRouterTtsTests(unittest.TestCase):
                 1.0,
                 None,
                 None,
-                "google/gemini-3.1-flash-tts-preview",
+                "google/gemini-3.8-flash-tts",
                 "документальное кино",
             )
 
@@ -194,12 +262,12 @@ class OpenRouterTtsTests(unittest.TestCase):
                 "Текст ролика",
                 settings,
                 "ru-RU-Masha:MAI-Voice-2",
-                tts_model="microsoft/mai-voice-2",
+                tts_model="microsoft/mai-voice-2.1",
                 tts_style="Детский развлекательный контент",
             )
 
         azure = captured["provider"]["options"]["azure"]
-        self.assertEqual(azure["style"], "cheerful")
+        self.assertEqual(azure["style"], "friendlycheerful")
         self.assertEqual(azure["styledegree"], 1.2)
         self.assertEqual(captured["input"], "Текст ролика")
 
@@ -299,7 +367,7 @@ class ParallelTtsTests(unittest.TestCase):
         self.assertLessEqual(peak_active, 3)
 
 
-GEMINI_MODEL = "google/gemini-3.1-flash-tts-preview"
+GEMINI_MODEL = "google/gemini-3.8-flash-tts"
 STYLE = "документальное кино"
 
 

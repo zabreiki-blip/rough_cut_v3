@@ -1,7 +1,7 @@
 // Stage 1 core pipeline: analyze / TTS job / phrase TTS / validate / build
 // timeline, plus the "live job status" panel that TTS progress drives.
 
-import { ids, appState, project, live } from "./state.js";
+import { ids, appState, project, live, defaults } from "./state.js";
 import {
   toast, appendLog, setStepState, formData, assertRequiredPath,
   postJSON, getJSON, isTransientPollingError, pollingBackoffMs,
@@ -346,10 +346,21 @@ function restoreTtsControls(state) {
   if (state.provider === "macos") {
     ids.provider.value = "macos";
   } else if (state.tts_model) {
-    ids.provider.value = String(state.tts_model);
+    const savedModel = String(state.tts_model);
+    const modelAliases = defaults.tts_model_aliases || {};
+    const modelIds = new Set((defaults.tts_models || []).map(({id}) => id));
+    const alias = modelAliases[savedModel];
+    const fallbackModel = defaults.tts_model || defaults.tts_models?.[0]?.id;
+    const restoredModel = modelIds.has(savedModel)
+      ? savedModel
+      : (modelIds.has(alias) ? alias : fallbackModel);
+    if (restoredModel) ids.provider.value = restoredModel;
   }
   if (Object.prototype.hasOwnProperty.call(state, "tts_style") && ids.tts_style) {
     ids.tts_style.value = String(state.tts_style || "");
+  }
+  if (state.provider !== "macos" && state.tts_model && ids.provider.value !== String(state.tts_model)) {
+    appendLog(`Модель озвучки из сохранённой задачи заменена на ${ids.provider.value}.`, "warn");
   }
   syncTtsStyleAvailability();
   if (state.gender) ids.gender.value = String(state.gender);

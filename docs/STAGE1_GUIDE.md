@@ -215,10 +215,15 @@ scripts/validate-stage1 \
 
 ## 5. TTS-провайдеры
 
-| Провайдер | Env key | Голоса (жен/муж) | Примечания |
-|-----------|---------|------------------|------------|
-| `openrouter · MAI-Voice-2` | `OPENROUTER_API_KEY` | Masha / Lev | Выразительный Azure TTS; описание подачи сопоставляется со style |
-| `openrouter · Gemini 3.1 Flash TTS` | `OPENROUTER_API_KEY` | Aoede / Charon | Режиссёрские инструкции на естественном языке |
+| Модель | Env key | Голоса (жен/муж) | Примечания |
+|--------|---------|------------------|------------|
+| `openrouter · MAI-Voice-2.1` | `OPENROUTER_API_KEY` | Masha / Lev | Выразительная длинная озвучка. Описание подачи сопоставляется с доступным Azure style |
+| `openrouter · MAI-Voice-2.1-Flash` | `OPENROUTER_API_KEY` | Masha / Lev | Более быстрая и бюджетная версия MAI |
+| `openrouter · Gemini 3.8 Flash TTS` | `OPENROUTER_API_KEY` | Aoede / Charon | Режиссёрские инструкции естественным языком. Преемник Gemini 3.1 Flash TTS |
+| `openrouter · Gemini 3.8 Flash Lite TTS` | `OPENROUTER_API_KEY` | Aoede / Charon | Более экономичная версия Gemini для черновиков и больших объёмов |
+| `openrouter · Qwen-Audio-3.1-TTS Flash` | `OPENROUTER_API_KEY` | Veter / Veter | Подтверждённый русский голос «Ветер» используется для обоих значений пола. MP3 декодируется в WAV с настроенной частотой |
+| `openrouter · HeyGen Voice Turbo` | `OPENROUTER_API_KEY` | Nadine / Nadine | Только поддерживаемые теги вроде `[sad]` и `[whispers]`. Исходный PCM mono 44,1 кГц сохраняется в WAV на 44,1 кГц |
+| `openrouter · HeyGen Voice Turbo:free` | `OPENROUTER_API_KEY` | Nadine / Nadine | Бесплатный вариант для проб, доступность и задержка могут быть ограничены |
 | `macos` | — | Milena / Yuri | Бесплатный, для тестов. В Docker нужен коннектор |
 
 **Переопределение:**
@@ -226,8 +231,12 @@ scripts/validate-stage1 \
 - `--voice Aoede` — конкретный голос
 - `--gender female|male` — выбор по полу
 
-Gemini TTS доступен только через OpenRouter. Поле «Интонация / стиль / формат ролика» активно для всех
-OpenRouter-моделей и сохраняется вместе с checkpoint TTS-задачи.
+Gemini TTS доступен через OpenRouter. Поле «Интонация / стиль / формат ролика»
+передаётся Gemini и Qwen как инструкция, для MAI сопоставляется с Azure style,
+а для HeyGen должно содержать поддерживаемые аудиотеги в квадратных скобках.
+Значение поля сохраняется вместе с checkpoint TTS-задачи. По умолчанию выбрана
+MAI-Voice-2.1. Сохранённые задания на устаревшей MAI-Voice-2 продолжаются на
+MAI-Voice-2.1, а задания на Gemini 3.1 Flash TTS Preview — на Gemini 3.8 Flash TTS.
 
 **Retry:** до 4 попыток; задержки перед повторами — 8с, 16с и 24с.
 
@@ -451,6 +460,10 @@ scripts/run-macos-connector
 | `TTS_GENDER` | `female` | Пол голоса |
 | `MAX_ZK_BLOCKS` | `40` | Максимум legacy-блоков после объединения |
 | `MACOS_COMMAND_TIMEOUT` | `900` | Таймаут `say`/`afconvert`, секунд |
+| `OPENROUTER_TTS_MODEL` | `microsoft/mai-voice-2.1` | Модель OpenRouter TTS по умолчанию |
+| `OPENROUTER_TTS_VOICE_FEMALE` | `ru-RU-Masha:MAI-Voice-2.1` | Женский голос MAI |
+| `OPENROUTER_TTS_VOICE_MALE` | `ru-RU-Lev:MAI-Voice-2.1` | Мужской голос MAI |
+| `OPENROUTER_TTS_SAMPLE_RATE` | `24000` | Частота WAV для OpenRouter TTS, Гц. HeyGen использует 44100 |
 | `OPENROUTER_GEMINI_TTS_VOICE_FEMALE` | `Aoede` | Женский голос Gemini через OpenRouter |
 | `OPENROUTER_GEMINI_TTS_VOICE_MALE` | `Charon` | Мужской голос Gemini через OpenRouter |
 | `MACOS_TTS_RATE` | `175` | Скорость macOS TTS (wpm) |

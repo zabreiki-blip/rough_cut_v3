@@ -404,8 +404,9 @@
           <label class="field">
             <span>Способ озвучки</span>
             <select id="provider">
-              <option value="microsoft/mai-voice-2" {% if defaults.provider == 'openrouter' and defaults.tts_model == 'microsoft/mai-voice-2' %}selected{% endif %}>OpenRouter · MAI-Voice-2</option>
-              <option value="google/gemini-3.1-flash-tts-preview" {% if defaults.provider == 'openrouter' and defaults.tts_model == 'google/gemini-3.1-flash-tts-preview' %}selected{% endif %}>OpenRouter · Gemini 3.1 Flash TTS</option>
+              {% for model in defaults.tts_models %}
+              <option value="{{ model.id }}" data-style="{{ model.style }}" {% if defaults.provider == 'openrouter' and defaults.tts_model == model.id %}selected{% endif %}>OpenRouter · {{ model.label }}</option>
+              {% endfor %}
               <option value="macos" {% if defaults.provider == 'macos' %}selected{% endif %}>macOS (say)</option>
             </select>
           </label>
@@ -421,7 +422,7 @@
         <label class="field tts-style-field" id="tts_style_field">
           <span>Интонация / стиль / формат ролика</span>
           <textarea id="tts_style" maxlength="1000" rows="3" placeholder="Например: детский развлекательный контент — живо, тепло, с улыбкой и короткими выразительными паузами"></textarea>
-          <small id="tts_style_hint">Для Gemini это режиссёрская инструкция; для MAI описание переводится в ближайший Azure-стиль.</small>
+          <small id="tts_style_hint">Стиль подачи зависит от выбранной модели.</small>
         </label>
 
         <details class="advanced"><summary>Голос и пробный запуск</summary>

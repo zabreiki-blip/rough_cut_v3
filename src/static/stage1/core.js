@@ -2,7 +2,7 @@
 // utilities, HTTP wrappers, formatting, the confirm dialog and the
 // busy/action-availability reconciliation that touches every button.
 
-import { ids, toastContainer, appState } from "./state.js";
+import { ids, toastContainer, appState, defaults } from "./state.js";
 
 export function now() {
   return new Date().toLocaleTimeString("ru-RU");
@@ -199,14 +199,16 @@ export function syncTtsStyleAvailability() {
   const enabled = ids.provider.value !== "macos";
   ids.tts_style.disabled = !enabled;
   if (ids.tts_style_field) ids.tts_style_field.classList.toggle("is-disabled", !enabled);
-  if (ids.tts_style_hint) {
-    const isMai = ids.provider.value === "microsoft/mai-voice-2";
-    ids.tts_style_hint.textContent = !enabled
-      ? "Локальный macOS TTS не поддерживает режиссёрские инструкции."
-      : isMai
-        ? "MAI переводит описание в ближайший Azure-стиль; можно явно указать style:cheerful."
-        : "Gemini получает описание как режиссёрскую инструкцию к каждому блоку."
-  }
+  if (!ids.tts_style_hint) return;
+  const model = defaults.tts_models?.find(({id}) => id === ids.provider.value);
+  const hints = {
+    azure: "MAI использует ближайший доступный Azure-стиль речи.",
+    instructions: "Инструкция по подаче передаётся модели вместе с текстом.",
+    tags: "HeyGen распознаёт только поддерживаемые аудиотеги в квадратных скобках, например [sad] или [whispers].",
+  };
+  ids.tts_style_hint.textContent = !enabled
+    ? "Локальный macOS TTS не поддерживает режиссёрские инструкции."
+    : (hints[model?.style] || "Стиль подачи зависит от выбранной модели.");
 }
 
 export function isLikelySafePath(pathValue) {

@@ -45,10 +45,9 @@ ids.btn_clear_log.addEventListener("click", () => {
 
 if (ids.use_llm) ids.use_llm.checked = false;
 ids.dry_run.checked = false;
-ids.provider.value = defaults.provider === "macos"
-  ? "macos"
-  : (defaults.tts_model || "microsoft/mai-voice-2");
-if (!ids.provider.value) ids.provider.value = "microsoft/mai-voice-2";
+const defaultTtsModel = defaults.tts_model || defaults.tts_models?.[0]?.id || "";
+ids.provider.value = defaults.provider === "macos" ? "macos" : defaultTtsModel;
+if (!ids.provider.value) ids.provider.value = defaults.tts_models?.[0]?.id || "";
 syncTtsStyleAvailability();
 ids.gender.value = defaults.gender || "female";
 applyStatus(initialStatus);

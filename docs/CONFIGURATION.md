@@ -36,16 +36,33 @@
 - `TTS_GENDER=female|male` (пол голоса по умолчанию)
 - `TTS_MAX_WORKERS=3` ограничивает параллельные запросы синтеза (`1–4`)
 - `ANALYZER_LLM_WORKERS=4` ограничивает параллельный анализ независимых LLM-чанков (`1–4`)
-- для `openrouter` доступны `microsoft/mai-voice-2` и
-  `google/gemini-3.1-flash-tts-preview` через отдельный TTS endpoint.
-  Русские MAI preset-голоса: `ru-RU-Masha:MAI-Voice-2` и
-  `ru-RU-Lev:MAI-Voice-2`. Их можно сменить через `OPENROUTER_TTS_MODEL`,
-  `OPENROUTER_TTS_VOICE`, `OPENROUTER_TTS_SAMPLE_RATE`
-  - можно задать пресеты: `OPENROUTER_TTS_VOICE_FEMALE`, `OPENROUTER_TTS_VOICE_MALE`
-  - для Gemini через OpenRouter: `OPENROUTER_GEMINI_TTS_VOICE_FEMALE`,
-    `OPENROUTER_GEMINI_TTS_VOICE_MALE`
-  - поле «Интонация / стиль / формат ролика» передаёт Gemini режиссёрский prompt,
-    а для MAI сопоставляет описание с Azure style; изменение поля инвалидирует TTS-кэш
+- OpenRouter TTS использует отдельный `/audio/speech` endpoint. В интерфейсе
+  доступны семь моделей:
+  - Microsoft MAI-Voice-2.1 и MAI-Voice-2.1-Flash. Русские голоса Masha и Lev
+    задаются с суффиксом соответствующей версии модели. Flash дешевле и быстрее,
+    версия без Flash предназначена для более выразительной длинной озвучки.
+  - Google Gemini 3.8 Flash TTS и Gemini 3.8 Flash Lite TTS. Голоса по умолчанию
+    — Aoede и Charon. Lite рассчитана на экономичную высоконагрузочную озвучку.
+  - Qwen-Audio-3.1-TTS Flash. Для русского подтверждён голос Veter («Ветер»),
+    он используется для обоих значений пола голоса. Ответ MP3 декодируется в WAV
+    с частотой из `OPENROUTER_TTS_SAMPLE_RATE`.
+  - HeyGen Voice Turbo и его бесплатный вариант `:free`. По умолчанию используется
+    голос Nadine. Модель возвращает PCM mono 44,1 кГц, который сохраняется в WAV
+    с исходной частотой 44,1 кГц. Бесплатный вариант подходит для проб и может
+    иметь ограничения доступности.
+  - В интерфейсе по умолчанию выбрана MAI-Voice-2.1.
+    Старые сохранённые задания с `microsoft/mai-voice-2` переходят на MAI-Voice-2.1,
+    а `google/gemini-3.1-flash-tts-preview` — на Gemini 3.8 Flash TTS.
+  - `OPENROUTER_TTS_MODEL`, `OPENROUTER_TTS_VOICE`, `OPENROUTER_TTS_SAMPLE_RATE`
+    задают модель, голос MAI и частоту WAV. Голоса MAI по полу задаются через
+    `OPENROUTER_TTS_VOICE_FEMALE` и `OPENROUTER_TTS_VOICE_MALE`.
+    Для Gemini доступны `OPENROUTER_GEMINI_TTS_VOICE_FEMALE` и
+    `OPENROUTER_GEMINI_TTS_VOICE_MALE`.
+  - поле «Интонация / стиль / формат ролика» передаётся Gemini и Qwen как
+    инструкция по подаче. Для MAI описание сопоставляется с доступным Azure style.
+    HeyGen принимает только поддерживаемые аудиотеги в квадратных скобках,
+    например `[sad]` и `[whispers]`.
+    Изменение поля инвалидирует TTS-кэш.
 - для macOS (бесплатно, локально): `MACOS_TTS_VOICE_FEMALE`, `MACOS_TTS_VOICE_MALE`, `MACOS_TTS_RATE` (по умолчанию `Milena/Yuri`)
   - `MACOS_TTS_VOICE` — голос по умолчанию (`Milena`), если не задан голос по полу;
     `MACOS_TTS_SAMPLE_RATE` — частота WAV в Гц (по умолчанию `24000`, диапазон `8000–192000`)
