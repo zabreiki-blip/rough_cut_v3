@@ -331,6 +331,43 @@ def test_audio_only_source_requires_placeholder_card() -> None:
         build_nested_xml(_timeline(), catalog)
 
 
+def test_video_without_audio_has_no_audio_clip_in_source_or_final() -> None:
+    catalog = {"свиблова": {**_catalog()["свиблова"], "has_audio": False}}
+    root = _root(build_nested_xml(_timeline(), catalog))
+    source = root.find("./project/children/bin/children/sequence")
+    final = root.find("./project/children/sequence")
+    assert source is not None and final is not None
+    assert source.find("./media/audio/track/clipitem") is None
+    assert final.find("./media/audio/track/clipitem/sequence") is None
+
+
+def test_external_audio_is_separate_and_clamped_to_its_duration() -> None:
+    catalog = {
+        "свиблова": {
+            **_catalog()["свиблова"],
+            "has_audio": False,
+            "external_audio_path": "/Volumes/L_BRICK/DOP/Свиблова.wav",
+            "external_audio_duration_sec": 2.0,
+            "external_audio_channels": 1,
+        }
+    }
+    root = _root(build_nested_xml(_timeline(), catalog))
+    source = root.find("./project/children/bin/children/sequence")
+    assert source is not None
+    clip = source.find("./media/audio/track/clipitem")
+    assert clip is not None
+    assert clip.findtext("duration") == "50"
+    assert clip.findtext("out") == "50"
+    assert clip.findtext("file/name") == "Свиблова.wav"
+    assert clip.findtext("file/media/audio/channelcount") == "1"
+    assert clip.findtext("file/pathurl").endswith(
+        "/%D0%A1%D0%B2%D0%B8%D0%B1%D0%BB%D0%BE%D0%B2%D0%B0.wav"
+    )
+    video_file = source.find("./media/video/track/clipitem/file")
+    assert video_file is not None
+    assert video_file.find("media/audio") is None
+
+
 def _all_reasons_timeline() -> FullTimeline:
     def snh(seg_id: str, start: float, **extra) -> TimelineSegment:
         return TimelineSegment(

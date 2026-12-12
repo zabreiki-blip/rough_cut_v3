@@ -100,6 +100,33 @@ def test_changed_wav_timeline_or_mode_gives_new_build_id(client) -> None:
     assert len(_build_dirs(paths)) == 4
 
 
+def test_source_inputs_track_the_companion_wav(tmp_path: Path) -> None:
+    video = tmp_path / "viewing.mov"
+    audio = tmp_path / "viewing.wav"
+    video.write_bytes(b"video")
+    audio.write_bytes(b"wav")
+    catalog = {
+        "viewing": {"path": str(video), "external_audio_path": str(audio)},
+    }
+
+    before = stage3_builds.source_inputs(catalog, project_root=tmp_path)
+    assert before[0]["external_audio"]["path"] == audio.name
+    audio.write_bytes(b"updated-wav")
+    after = stage3_builds.source_inputs(catalog, project_root=tmp_path)
+    assert after != before
+    assert after[0]["path"] == before[0]["path"]
+
+
+def test_exporter_version_invalidates_an_existing_build(client, monkeypatch) -> None:
+    http, _paths = _complete_setup(client)
+    assert _prepare(http).status_code == 200
+    monkeypatch.setattr(stage3_builds, "EXPORTER_VERSION", stage3_builds.EXPORTER_VERSION + 1)
+
+    build = http.get("/stage3/status?project=BRIK").get_json()["result"]["build"]
+    assert build["is_current"] is False
+    assert "settings_sha256" in build["stale_reasons"]
+
+
 def test_build_id_depends_on_matches_fingerprint_and_sources(tmp_path: Path) -> None:
     media = tmp_path / "v1.mp4"
     media.write_bytes(b"abc")

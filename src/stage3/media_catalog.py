@@ -54,6 +54,7 @@ class MediaSource:
     height: int | None
     media_kind: str
     has_audio: bool
+    audio_channels: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -120,7 +121,7 @@ def probe_media(
                 "-v",
                 "error",
                 "-show_entries",
-                "format=duration:stream=codec_type,avg_frame_rate,r_frame_rate,width,height",
+                "format=duration:stream=codec_type,avg_frame_rate,r_frame_rate,width,height,channels",
                 "-of",
                 "json",
                 str(path),
@@ -151,9 +152,15 @@ def probe_media(
         ),
         {},
     )
-    has_audio = any(
-        isinstance(stream, dict) and stream.get("codec_type") == "audio" for stream in streams
+    audio = next(
+        (
+            stream
+            for stream in streams
+            if isinstance(stream, dict) and stream.get("codec_type") == "audio"
+        ),
+        None,
     )
+    channels = audio.get("channels") if audio is not None else None
     format_payload = payload.get("format") if isinstance(payload, dict) else {}
     format_payload = format_payload if isinstance(format_payload, dict) else {}
     try:
@@ -167,7 +174,8 @@ def probe_media(
         "width": int(video["width"]) if video.get("width") is not None else None,
         "height": int(video["height"]) if video.get("height") is not None else None,
         "media_kind": "video" if video else "audio",
-        "has_audio": has_audio,
+        "has_audio": audio is not None,
+        "audio_channels": channels if isinstance(channels, int) and channels > 0 else None,
     }
 
 
@@ -249,6 +257,9 @@ def _cached_probe_metadata(
             "height": int(metadata["height"]) if metadata["height"] is not None else None,
             "media_kind": str(metadata["media_kind"]),
             "has_audio": metadata["has_audio"],
+            "audio_channels": (
+                int(metadata["audio_channels"]) if metadata.get("audio_channels") else None
+            ),
         }
     except (TypeError, ValueError):
         return None
@@ -328,6 +339,7 @@ def scan_media_directory(
             "metadata": metadata,
         }
         next_entries[relative_path] = cache_entry
+        audio_channels = metadata.get("audio_channels")
         sources.append(
             MediaSource(
                 source_id=_source_id(relative_path),
@@ -345,6 +357,7 @@ def scan_media_directory(
                 height=int(metadata["height"]) if metadata["height"] is not None else None,
                 media_kind=str(metadata["media_kind"]),
                 has_audio=bool(metadata["has_audio"]),
+                audio_channels=audio_channels if isinstance(audio_channels, int) else None,
             )
         )
     scan_relative = resolved.relative_to(root).as_posix()

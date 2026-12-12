@@ -33,7 +33,7 @@ from stage3.nested_xml import MediaSource
 from stage_common import _scenario_revision_matches
 
 BUILD_SCHEMA_VERSION = 1
-EXPORTER_VERSION = 2
+EXPORTER_VERSION = 3
 BUILDS_KEEP = 20
 BUILD_ID_RE = re.compile(r"[0-9a-f]{16}")
 LATEST_FILENAME = "latest.json"
@@ -181,7 +181,7 @@ def _xml_fields_sha256(source_id: str, entry: object, project_root: Path | None)
     """Hash of every catalog field the XML exporter reads (paths made portable)."""
 
     fields = asdict(MediaSource.from_value(source_id, entry))
-    for key in ("path", "placeholder_path"):
+    for key in ("path", "placeholder_path", "external_audio_path"):
         fields[key] = _portable_path(str(fields.get(key) or ""), project_root)
     return sha256_text(canonical_json(fields))
 
@@ -199,16 +199,34 @@ def source_inputs(
         entry = catalog[source_id]
         path = str(_entry_value(entry, "path", "container_path", "media_path") or "")
         size, mtime_ns = _stat(path, path_resolver) if path else (None, None)
-        result.append(
-            {
-                "source_id": str(source_id),
-                "path": _portable_path(path, project_root),
-                "size": size,
-                "mtime_ns": mtime_ns,
-                "xml_fields_sha256": _xml_fields_sha256(str(source_id), entry, project_root),
+        fields: dict[str, Any] = {
+            "source_id": str(source_id),
+            "path": _portable_path(path, project_root),
+            "size": size,
+            "mtime_ns": mtime_ns,
+            "xml_fields_sha256": _xml_fields_sha256(str(source_id), entry, project_root),
+        }
+        companion = str(_entry_value(entry, "external_audio_path") or "")
+        if companion:
+            wav_size, wav_mtime_ns = _stat(companion, path_resolver)
+            fields["external_audio"] = {
+                "path": _portable_path(companion, project_root),
+                "size": wav_size,
+                "mtime_ns": wav_mtime_ns,
             }
-        )
+        result.append(fields)
     return result
+
+
+def export_settings_sha256(timeline_data: dict) -> str:
+    settings = {
+        "fps": timeline_data.get("fps"),
+        "width": timeline_data.get("width"),
+        "height": timeline_data.get("height"),
+        "edit_policy_version": timeline_data.get("edit_policy_version"),
+        "exporter_version": EXPORTER_VERSION,
+    }
+    return sha256_text(canonical_json(settings))
 
 
 def collect_inputs(
@@ -225,13 +243,6 @@ def collect_inputs(
     """Build inputs; ``export_catalog`` is the exact catalog the XML is generated from."""
 
     sources = source_inputs(export_catalog, project_root=project_root, path_resolver=path_resolver)
-    settings = {
-        "fps": timeline_data.get("fps"),
-        "width": timeline_data.get("width"),
-        "height": timeline_data.get("height"),
-        "edit_policy_version": timeline_data.get("edit_policy_version"),
-        "exporter_version": EXPORTER_VERSION,
-    }
     media_mapping = {
         "mapped": {item["source_id"]: item["path"] for item in sources},
         "unmapped": sorted(str(item) for item in unmapped_source_ids),
@@ -241,7 +252,7 @@ def collect_inputs(
         "normalization_revision": timeline_data.get("normalization_revision"),
         "timeline_sha256": timeline_sha256,
         "sync_matches_fingerprint": str(timeline_data.get("sync_matches_fingerprint") or ""),
-        "settings_sha256": sha256_text(canonical_json(settings)),
+        "settings_sha256": export_settings_sha256(timeline_data),
         "wav": wav_inputs(
             plan, project_root=project_root, progress=progress, path_resolver=path_resolver
         ),
@@ -318,7 +329,7 @@ def build_stale_reasons(build: dict, current: dict) -> list[str]:
         stored.get("scenario_revision_id"), current["scenario_revision_id"]
     ):
         reasons.append("scenario_revision_id")
-    for key in ("sync_matches_fingerprint", "timeline_sha256"):
+    for key in ("sync_matches_fingerprint", "timeline_sha256", "settings_sha256"):
         if key in current:
             value = str(stored.get(key) or "")
             if value and value != str(current[key] or ""):
