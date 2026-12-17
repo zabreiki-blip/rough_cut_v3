@@ -115,9 +115,7 @@ class OpenRouterTtsTests(unittest.TestCase):
         )
         model = "qwen/qwen-audio-3.1-tts-flash"
         voice, _ = _pick_voice(settings, "openrouter", None, None, model)
-        response = SimpleNamespace(
-            status_code=200, content=b"mp3", headers={}, close=lambda: None
-        )
+        response = SimpleNamespace(status_code=200, content=b"mp3", headers={}, close=lambda: None)
         requests = SimpleNamespace(post=unittest.mock.Mock(return_value=response))
         with (
             patch.dict(sys.modules, {"requests": requests}),
@@ -126,13 +124,16 @@ class OpenRouterTtsTests(unittest.TestCase):
             wav = _synthesize_openrouter_wav(
                 "Тест", settings, voice, tts_model=model, tts_style="Спокойно"
             )
-        self.assertEqual(requests.post.call_args.kwargs["json"], {
-            "model": model,
-            "input": "Тест",
-            "voice": "qwen-audio-3.1-tts-flash-veter_ru",
-            "response_format": "mp3",
-            "instructions": "Спокойно",
-        })
+        self.assertEqual(
+            requests.post.call_args.kwargs["json"],
+            {
+                "model": model,
+                "input": "Тест",
+                "voice": "qwen-audio-3.1-tts-flash-veter_ru",
+                "response_format": "mp3",
+                "instructions": "Спокойно",
+            },
+        )
         decode.assert_called_once_with(b"mp3", 24000)
         self.assertTrue(wav.startswith(b"RIFF"))
 

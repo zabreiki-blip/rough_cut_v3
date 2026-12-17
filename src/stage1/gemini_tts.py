@@ -308,8 +308,20 @@ def _openrouter_wav_rate(model: str, settings) -> int:
 def _decode_openrouter_mp3(data: bytes, sample_rate: int) -> bytes:
     result = subprocess.run(
         [
-            "ffmpeg", "-v", "error", "-f", "mp3", "-i", "pipe:0",
-            "-ac", "1", "-ar", str(sample_rate), "-f", "s16le", "pipe:1",
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "mp3",
+            "-i",
+            "pipe:0",
+            "-ac",
+            "1",
+            "-ar",
+            str(sample_rate),
+            "-f",
+            "s16le",
+            "pipe:1",
         ],
         input=data,
         capture_output=True,
