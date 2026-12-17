@@ -103,7 +103,7 @@ jobs:
 
       # Node 24 is the current Active LTS (Node 20 is EOL); eslint 8.57.1
       # supports ^12.22 || ^14.17 || >=16, and the JS tests are run on Node 24.
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "24"
           cache: npm
