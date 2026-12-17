@@ -9,7 +9,7 @@ be done once without rebuilding the rough cut.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
 import math
 from pathlib import Path
@@ -21,6 +21,7 @@ from xml.etree import ElementTree as ET
 
 from stage2.assembly_plan import build_assembly_plan
 from stage2.models import FullTimeline, TimelineSegment
+from stage2.frame_utils import ClipFrames, clip_frames, frames, source_range
 from stage_common import is_exportable_match
 
 logger = logging.getLogger(__name__)
@@ -39,6 +40,11 @@ class MediaSource:
     name: str = ""
     media_kind: str = "video"
     placeholder_path: str = ""
+    has_audio: bool = True
+    audio_path: str = ""
+    audio_duration_sec: float = 0.0
+    audio_channels: int = 0
+    audio_sample_rate: int = 0
 
     @property
     def has_video(self) -> bool:
@@ -70,6 +76,11 @@ class MediaSource:
                 ),
                 media_kind=_media_kind(raw),
                 placeholder_path=str(raw.get("placeholder_path") or ""),
+                has_audio=bool(raw.get("has_audio", True)),
+                audio_path=str(raw.get("audio_path") or ""),
+                audio_duration_sec=_number(raw.get("audio_duration_sec")),
+                audio_channels=_integer(raw.get("audio_channels"), 0),
+                audio_sample_rate=_integer(raw.get("audio_sample_rate"), 0),
             )
         return cls(
             id=str(getattr(value, "id", getattr(value, "source_id", source_id))),
@@ -93,6 +104,11 @@ class MediaSource:
             ),
             media_kind=str(getattr(value, "media_kind", "video")),
             placeholder_path=str(getattr(value, "placeholder_path", "")),
+            has_audio=bool(getattr(value, "has_audio", True)),
+            audio_path=str(getattr(value, "audio_path", "")),
+            audio_duration_sec=_number(getattr(value, "audio_duration_sec", 0)),
+            audio_channels=_integer(getattr(value, "audio_channels", 0), 0),
+            audio_sample_rate=_integer(getattr(value, "audio_sample_rate", 0), 0),
         )
 
 
@@ -122,15 +138,6 @@ def _rate(parent: ET.Element, fps: int) -> None:
     rate = _sub(parent, "rate")
     _sub(rate, "timebase", fps)
     _sub(rate, "ntsc", "FALSE")
-
-
-def _frames(seconds: float, fps: int) -> int:
-    return math.ceil(seconds * fps)
-
-
-def _source_frames(seconds: float, fps: int) -> int:
-    """Frames of an absolute source position; float noise (10.04 * 25) must not add a frame."""
-    return math.ceil(round(seconds * fps, 6))
 
 
 def _path_url(path: str) -> str:
@@ -292,7 +299,9 @@ def _validate(
         if matched_source is None:
             raise ValueError(f"segment {segment.id} references unknown source {segment.source_id}")
         tolerance = 1.0 / timeline.fps
-        if segment.source_out_sec > matched_source.duration + tolerance:
+        if frames(segment.source_out_sec, timeline.fps) > frames(
+            matched_source.duration, timeline.fps
+        ):
             raise ValueError(f"segment {segment.id} source range exceeds media duration")
         range_duration = segment.source_out_sec - segment.source_in_sec
         if (
@@ -357,8 +366,13 @@ def _media_file(
         _sub(characteristics, "height", source.height)
         _sub(characteristics, "pixelaspectratio", "square")
         _rate(characteristics, fps)
-    audio = _sub(media, "audio")
-    _sub(audio, "channelcount", "2")
+    if source.has_audio and not source.audio_path:
+        audio = _sub(media, "audio")
+        if source.audio_sample_rate:
+            characteristics = _sub(audio, "samplecharacteristics")
+            _sub(characteristics, "samplerate", source.audio_sample_rate)
+        if source.audio_channels:
+            _sub(audio, "channelcount", source.audio_channels)
 
 
 def _source_sequence(
@@ -369,7 +383,7 @@ def _source_sequence(
     sequence_name: str,
 ) -> None:
     fps = int(source.fps)
-    duration = _frames(source.duration, fps)
+    duration = frames(source.duration, fps)
     sequence = _sequence_header(
         parent,
         sequence_id=sequence_id,
@@ -409,18 +423,29 @@ def _source_sequence(
     _sub(source_track, "mediatype", "video")
     _sub(source_track, "trackindex", 1)
 
+    if not source.has_audio and not source.audio_path:
+        return
     audio = _sub(media, "audio")
     _audio_format(audio)
     audio_track = _sub(audio, "track")
     audio_clip = ET.SubElement(audio_track, "clipitem", {"id": f"clip-{file_id}-a"})
-    _sub(audio_clip, "name", Path(source.path).name)
-    _sub(audio_clip, "duration", duration)
+    audio_duration = duration
+    if source.audio_path:
+        audio_duration = frames(source.audio_duration_sec or source.duration, fps)
+    audio_end = min(duration, audio_duration)
+    _sub(audio_clip, "name", Path(source.audio_path or source.path).name)
+    _sub(audio_clip, "duration", audio_duration)
     _rate(audio_clip, fps)
     _sub(audio_clip, "start", 0)
-    _sub(audio_clip, "end", duration)
+    _sub(audio_clip, "end", audio_end)
     _sub(audio_clip, "in", 0)
-    _sub(audio_clip, "out", duration)
-    if source.has_video:
+    _sub(audio_clip, "out", audio_end)
+    if source.audio_path:
+        recording = replace(
+            source, path=source.audio_path, media_kind="audio", has_audio=True, audio_path=""
+        )
+        _media_file(audio_clip, recording, f"audio-{file_id}", audio_duration)
+    elif source.has_video:
         ET.SubElement(audio_clip, "file", {"id": file_id})
     else:
         _media_file(audio_clip, source, file_id, duration)
@@ -462,20 +487,23 @@ def _volume_filter(clip: ET.Element, keys: list[tuple[float, float]], fps: int) 
     else:
         for when, gain in keys:
             keyframe = _sub(parameter, "keyframe")
-            _sub(keyframe, "when", max(0, _frames(when, fps)))
+            _sub(keyframe, "when", max(0, frames(when, fps)))
             _sub(keyframe, "value", gain)
 
 
-def _translation_clip(track: ET.Element, segment: TimelineSegment, fps: int, path_resolver) -> None:
+def _translation_clip(
+    track: ET.Element, segment: TimelineSegment, fps: int, path_resolver, shift: int
+) -> int:
     audio = segment.translation_audio
     if audio is None:
         raise ValueError(f"segment {segment.id} has no translation audio")
-    start = _frames(segment.start_sec + audio["timeline_offset_sec"], fps)
-    source_in = _source_frames(audio["source_in_sec"], fps)
-    source_out = _source_frames(audio["source_out_sec"], fps)
+    start = frames(segment.start_sec + audio["timeline_offset_sec"], fps) + shift
+    source_in, source_out = source_range(audio["source_in_sec"], audio["source_out_sec"], fps)
+    if source_out > frames(audio["source_duration_sec"], fps):
+        raise ValueError(f"{segment.id} exceeds translation duration")
     clip = ET.SubElement(track, "clipitem", {"id": f"clip-translation-{segment.id}"})
     _sub(clip, "name", f"{segment.id} translation")
-    _sub(clip, "duration", _source_frames(audio["source_duration_sec"], fps))
+    _sub(clip, "duration", frames(audio["source_duration_sec"], fps))
     _rate(clip, fps)
     _sub(clip, "start", start)
     _sub(clip, "end", start + source_out - source_in)
@@ -485,7 +513,7 @@ def _translation_clip(track: ET.Element, segment: TimelineSegment, fps: int, pat
     _sub(file_el, "name", Path(audio["path"]).name)
     _sub(file_el, "pathurl", _path_url(audio["path"]))
     _rate(file_el, fps)
-    _sub(file_el, "duration", _source_frames(audio["source_duration_sec"], fps))
+    _sub(file_el, "duration", frames(audio["source_duration_sec"], fps))
     rate, depth, channels = _wav_params(audio["path"], path_resolver)
     audio_el = _sub(_sub(file_el, "media"), "audio")
     characteristics = _sub(audio_el, "samplecharacteristics")
@@ -496,6 +524,7 @@ def _translation_clip(track: ET.Element, segment: TimelineSegment, fps: int, pat
     source_track = _sub(clip, "sourcetrack")
     _sub(source_track, "mediatype", "audio")
     _sub(source_track, "trackindex", 1)
+    return start + source_out - source_in
 
 
 def _nested_clip(
@@ -507,21 +536,16 @@ def _nested_clip(
     sequence_id: str,
     sequence_name: str,
     media_type: str,
-    timeline_fps: int,
+    bounds: ClipFrames,
 ) -> None:
+    if media_type == "audio" and not (source.has_audio or source.audio_path):
+        return
     source_fps = int(source.fps)
-    start = _frames(segment.start_sec, timeline_fps)
-    clip_end = (
-        segment.start_sec + segment.source_out_sec - segment.source_in_sec
-        if segment.translation_audio
-        else segment.end_sec
-    )
-    end = max(_frames(clip_end, timeline_fps), start + 1)
-    source_in = _frames(segment.source_in_sec, source_fps)
-    source_out = _frames(segment.source_out_sec, source_fps)
+    start, end = bounds.start, bounds.end
+    source_in, source_out = bounds.source_in, bounds.source_out
     clip = ET.SubElement(track, "clipitem", {"id": clip_id})
     _sub(clip, "name", sequence_name)
-    _sub(clip, "duration", _frames(source.duration, source_fps))
+    _sub(clip, "duration", frames(source.duration, source_fps))
     _rate(clip, source_fps)
     _sub(clip, "start", start)
     _sub(clip, "end", end)
@@ -543,7 +567,7 @@ def _nested_clip(
                 keys.append((finish, duck))
             else:
                 keys.extend([(finish - fade, duck), (finish, 1.0)])
-            _volume_filter(clip, keys, timeline_fps)
+            _volume_filter(clip, keys, source_fps)
     ET.SubElement(clip, "sequence", {"id": sequence_id})
     source_track = _sub(clip, "sourcetrack")
     _sub(source_track, "mediatype", media_type)
@@ -556,9 +580,9 @@ def _placeholder_clip(
     *,
     clip_id: str,
     timeline: FullTimeline,
+    bounds: ClipFrames,
 ) -> None:
-    start = _frames(segment.start_sec, timeline.fps)
-    end = max(_frames(segment.end_sec, timeline.fps), start + 1)
+    start, end = bounds.start, bounds.end
     duration = end - start
     label = f"RC_BLOCK {segment.block_uid} | {segment.speaker} [{segment.timecode}]"
     clip = ET.SubElement(track, "clipitem", {"id": clip_id})
@@ -591,26 +615,19 @@ def _voiceover_clip(
     *,
     clip_id: str,
     fps: int,
+    bounds: ClipFrames,
     recorded_files: dict[str, str] | None = None,
     path_resolver: Callable[[str], str] | None = None,
 ) -> None:
-    start = _frames(segment.start_sec, fps)
-    end = max(_frames(segment.end_sec, fps), start + 1)
+    start, end = bounds.start, bounds.end
     duration = end - start
     recorded = segment.voiceover_kind == "recorded"
-    in_frame, out_frame, file_duration = 0, duration, duration
-    if recorded:
-        if not segment.source_out_sec > segment.source_in_sec >= 0:
-            raise ValueError(
-                f"segment {segment.id} has no valid recorded voiceover range for XML export"
-            )
-        # in/out come from absolute source seconds, start/end from the timeline: rounding
-        # of one never feeds into the other, so a long recording does not drift.
-        in_frame = _source_frames(segment.source_in_sec, fps)
-        out_frame = max(_source_frames(segment.source_out_sec, fps), in_frame + 1)
-        file_duration = _source_frames(
-            max(segment.audio_source_duration_sec, segment.source_out_sec), fps
-        )
+    in_frame, out_frame = bounds.source_in, bounds.source_out
+    file_duration = (
+        frames(segment.audio_source_duration_sec or segment.source_out_sec, fps)
+        if recorded
+        else duration
+    )
     clip = ET.SubElement(track, "clipitem", {"id": clip_id})
     _sub(clip, "name", segment.id)
     _sub(clip, "duration", file_duration if recorded else duration)
@@ -715,6 +732,11 @@ def build_nested_xml(
                 or canonical.height != source.height
                 or canonical.media_kind != source.media_kind
                 or canonical.placeholder_path != source.placeholder_path
+                or canonical.audio_path != source.audio_path
+                or canonical.has_audio != source.has_audio
+                or canonical.audio_duration_sec != source.audio_duration_sec
+                or canonical.audio_channels != source.audio_channels
+                or canonical.audio_sample_rate != source.audio_sample_rate
             ):
                 raise ValueError(
                     f"catalog entries for {source.path} have inconsistent media metadata"
@@ -735,7 +757,7 @@ def build_nested_xml(
         (segment.end_sec for segment in full_timeline.segments if segment.type != "tech"),
         default=0.0,
     )
-    total_frames = _frames(total_seconds, full_timeline.fps)
+    total_frames = frames(total_seconds, full_timeline.fps)
     final = _sequence_header(
         children,
         sequence_id="sequence-rough-cut",
@@ -757,18 +779,21 @@ def build_nested_xml(
 
     clip_number = 0
     recorded_files: dict[str, str] = {}
+    cursor = 0
     for index, segment in enumerate(full_timeline.segments):
         status = items[index].get("status")
         if status == "skipped" or segment.type == "tech" or segment.duration_sec <= 0:
             continue
-        entry = sequence_by_source.get(segment.source_id)
-        if status == "ready" and segment.type in {"snh", "host", "life"}:
-            if entry is None:
-                raise ValueError(
-                    f"segment {segment.id} is ready but source {segment.source_id!r} "
-                    "is not in the media catalog"
-                )
-            source, sequence_id, _, sequence_name = entry
+        matched = status == "ready" and segment.type in {"snh", "host", "life"}
+        if matched and segment.source_id not in sequence_by_source:
+            raise ValueError(
+                f"segment {segment.id} is ready but source {segment.source_id!r} "
+                "is not in the media catalog"
+            )
+        bounds = clip_frames(segment, full_timeline.fps, cursor, matched=matched)
+        cursor = bounds.end
+        if matched:
+            source, sequence_id, _, sequence_name = sequence_by_source[segment.source_id]
             clip_number += 1
             _nested_clip(
                 video_track,
@@ -778,7 +803,7 @@ def build_nested_xml(
                 sequence_id=sequence_id,
                 sequence_name=sequence_name,
                 media_type="video",
-                timeline_fps=full_timeline.fps,
+                bounds=bounds,
             )
             _nested_clip(
                 source_audio_track,
@@ -788,10 +813,8 @@ def build_nested_xml(
                 sequence_id=sequence_id,
                 sequence_name=sequence_name,
                 media_type="audio",
-                timeline_fps=full_timeline.fps,
+                bounds=bounds,
             )
-            if segment.translation_audio and translation_track is not None:
-                _translation_clip(translation_track, segment, full_timeline.fps, path_resolver)
         elif status == "placeholder" and segment.type in {"snh", "host", "life"}:
             if not segment.placeholder_path:
                 raise ValueError(
@@ -803,9 +826,8 @@ def build_nested_xml(
                 segment,
                 clip_id=f"clip-final-{clip_number}-placeholder",
                 timeline=full_timeline,
+                bounds=bounds,
             )
-            if segment.translation_audio and translation_track is not None:
-                _translation_clip(translation_track, segment, full_timeline.fps, path_resolver)
         elif status == "ready" and segment.type == "zk" and segment.wav_path:
             clip_number += 1
             _voiceover_clip(
@@ -814,9 +836,20 @@ def build_nested_xml(
                 clip_id=f"clip-final-{clip_number}-zk",
                 fps=full_timeline.fps,
                 recorded_files=recorded_files,
+                bounds=bounds,
                 path_resolver=path_resolver,
             )
 
+        if segment.translation_audio and translation_track is not None:
+            shift = bounds.start - frames(segment.start_sec, full_timeline.fps)
+            translated_end = _translation_clip(
+                translation_track, segment, full_timeline.fps, path_resolver, shift
+            )
+            cursor = max(cursor, translated_end)
+
+    final_duration = final.find("duration")
+    assert final_duration is not None
+    final_duration.text = str(max(total_frames, cursor))
     ET.indent(root, space="  ")
     declaration = '<?xml version="1.0" encoding="UTF-8"?>\n'
     doctype = (

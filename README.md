@@ -7,8 +7,8 @@
 ## Быстрый старт
 
 Нужны Python 3.11 и ffmpeg/ffprobe. На macOS их можно установить командой
-`brew install python@3.11 ffmpeg`; для старых `.doc` дополнительно нужен
-`catdoc` (`brew install catdoc`). Запускайте команды из корня репозитория:
+`brew install python@3.11 ffmpeg`. Для старых `.doc` на macOS подходит встроенный
+`textutil`. Запускайте команды из корня репозитория:
 
 ```bash
 PYTHON_BIN=python3.11 ./scripts/setup-local

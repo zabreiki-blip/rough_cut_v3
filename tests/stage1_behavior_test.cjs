@@ -3087,6 +3087,48 @@ async function testStage3IndependentReadiness({state, stage3, core}) {
   } finally {globalThis.fetch = originalFetch;}
 }
 
+async function testStage3FpsExclusion({state, stage3}) {
+  const {ids, appState} = state;
+  const originalFetch = globalThis.fetch;
+  const originalSetTimeout = window.setTimeout;
+  const originalMode = ids.stage3_prepare_mode.value;
+  const bodies = [];
+  const ok = result => ({ok:true, status:200, json:async () => ({ok:true, result})});
+  let poll;
+  try {
+    window.setTimeout = (callback, delay) => {
+      if (delay === 250) poll = callback;
+      return 1;
+    };
+    globalThis.fetch = async (url, options) => {
+      if (url.includes("/jobs/prepare/start")) {
+        bodies.push(JSON.parse(options.body));
+        return ok({job_id:"fps", kind:"prepare", status:"queued"});
+      }
+      if (url.includes("/jobs/fps")) return ok({
+        kind:"prepare", status:"failed", error_code:"fps_conflict", mode:"complete",
+        blockers:[{reason:"fps_conflict", source_id:"extra", used:false, detail:"extra.mp4 — 50 fps"}],
+      });
+      throw Error(`Unexpected URL ${url}`);
+    };
+    appState.stage3JobRunning = false;
+    ids.stage3_prepare_mode.value = "complete";
+    await stage3.exportTimelineXml();
+    const pending = poll();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(ids.confirm_dialog_message.textContent, /extra.mp4.*50 fps/);
+    assert.equal(bodies.length, 1);
+    ids.btn_confirm_dialog_accept.onclick();
+    await pending;
+    assert.deepEqual(bodies[1], {...bodies[0], exclude_unused_source_ids:["extra"]});
+  } finally {
+    globalThis.fetch = originalFetch;
+    window.setTimeout = originalSetTimeout;
+    ids.stage3_prepare_mode.value = originalMode;
+    appState.stage3JobRunning = false;
+  }
+}
+
 async function testStage3ProcessingLifecycle({state, stage3}) {
   const {ids, appState} = state;
   const originalFetch = globalThis.fetch;
@@ -3362,6 +3404,7 @@ async function main() {
     ["testSyncAudioVerifyControl", () => testSyncAudioVerifyControl(modules)],
     ["testSyncAudioVerifyDisplay", () => testSyncAudioVerifyDisplay(modules)],
     ["testStage3ProcessingLifecycle", () => testStage3ProcessingLifecycle(modules)],
+    ["testStage3FpsExclusion", () => testStage3FpsExclusion(modules)],
     ["testTtsUncertainStartRecovery", () => testTtsUncertainStartRecovery(modules)],
     ["testTtsRejectedStartAction", () => testTtsRejectedStartAction(modules)],
     ["testStage3IndependentReadiness", () => testStage3IndependentReadiness(modules)],

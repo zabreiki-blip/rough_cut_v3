@@ -24,10 +24,10 @@ fi
 for command in ffmpeg ffprobe; do
   command -v "${command}" >/dev/null 2>&1 && ok "${command} найден" || fail "Нет ${command}: установите ffmpeg"
 done
-if command -v antiword >/dev/null 2>&1 || command -v catdoc >/dev/null 2>&1; then
+if command -v antiword >/dev/null 2>&1 || command -v catdoc >/dev/null 2>&1 || command -v textutil >/dev/null 2>&1; then
   ok "Конвертер .doc найден"
 else
-  warn "Нет antiword/catdoc; только старые .doc требуют brew install catdoc"
+  warn "Для старых .doc нужен antiword, catdoc или textutil"
 fi
 command -v node >/dev/null 2>&1 && ok "Node.js найден" || warn "Node.js не найден; CEP behavior test будет пропущен"
 if [[ ! -f "${ROOT_DIR}/.env" ]]; then

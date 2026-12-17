@@ -1128,7 +1128,11 @@ def _hole_seg(start: float, end: float, words: int) -> AsrSegment:
     return AsrSegment(text=_words(words), start=start, end=end, words=[], speaker="ГОЛОС 1")
 
 
-def test_default_chunking_is_five_minutes_with_short_overlap() -> None:
+def test_default_chunking_is_five_minutes_with_short_overlap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SYNC_CLOUD_ASR_CHUNK_MINUTES", raising=False)
+    monkeypatch.delenv("SYNC_CLOUD_ASR_OVERLAP_SEC", raising=False)
     assert cloud_asr.DEFAULT_CHUNK_MINUTES == 5.0
     assert cloud_asr.DEFAULT_OVERLAP_SEC == 20.0
     parts = plan_cloud_chunks(

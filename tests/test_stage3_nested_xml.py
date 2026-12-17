@@ -50,6 +50,58 @@ def _timeline() -> FullTimeline:
     )
 
 
+def test_nested_confirmed_sync_keeps_exact_frame_boundaries() -> None:
+    timeline = _timeline()
+    segment = timeline.segments[0]
+    segment.duration_sec = 0.28
+    segment.source_in_sec = 0.28
+    segment.source_out_sec = 0.56
+    root = _root(build_nested_xml(timeline, _catalog()))
+    for track in ("video", "audio"):
+        clip = root.find(f"./project/children/sequence/media/{track}/track/clipitem")
+        assert [clip.findtext(key) for key in ("start", "end", "in", "out")] == [
+            "0",
+            "7",
+            "7",
+            "14",
+        ]
+
+
+def test_nested_export_rejects_source_out_beyond_rounded_file_end() -> None:
+    timeline = _timeline()
+    segment = timeline.segments[0]
+    segment.source_in_sec = 117.001
+    segment.source_out_sec = 120.001
+    with pytest.raises(ValueError, match="source range exceeds media duration"):
+        build_nested_xml(timeline, _catalog())
+
+
+def test_nested_adjacent_subframe_clips_do_not_overlap_after_quantization() -> None:
+    segments = [
+        TimelineSegment(
+            id=f"snh{i}",
+            type="snh",
+            text="sync",
+            start_sec=start,
+            duration_sec=0.001,
+            source_id="свиблова",
+            source_in_sec=start,
+            source_out_sec=start + 0.001,
+            match_status="confirmed",
+        )
+        for i, start in enumerate((0.001, 0.002), start=1)
+    ]
+    root = _root(build_nested_xml(FullTimeline(project="BRIK", segments=segments), _catalog()))
+    sequence = root.find("./project/children/sequence")
+    assert sequence.findtext("duration") == "3"
+    for track in ("video", "audio"):
+        clips = sequence.findall(f"media/{track}/track/clipitem")
+        assert [[int(c.findtext(key)) for key in ("start", "end", "in", "out")] for c in clips] == [
+            [1, 2, 0, 1],
+            [2, 3, 0, 1],
+        ]
+
+
 def _catalog() -> dict:
     return {
         "свиблова": {

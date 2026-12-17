@@ -96,6 +96,51 @@ def test_valid_subframe_audio_segment_is_exported_as_one_frame() -> None:
     assert clip is not None
     assert clip.findtext("duration") == "1"
     assert clip.findtext("end") == str(int(clip.findtext("start")) + 1)
+    assert int(clip.findtext("end")) <= int(root.findtext("./sequence/duration"))
+
+
+def test_exact_frame_boundary_does_not_gain_a_frame() -> None:
+    timeline = FullTimeline(
+        project="BRIK",
+        fps=25,
+        segments=[
+            TimelineSegment(
+                id="zk1",
+                type="zk",
+                text="sync",
+                start_sec=0,
+                duration_sec=0.28,
+                wav_path="/tmp/zk1.wav",
+            )
+        ],
+    )
+    root = ET.fromstring(build_xml(timeline).split("\n", 2)[2])
+    clip = root.find("./sequence/media/audio/track/clipitem")
+    assert clip is not None
+    assert (clip.findtext("start"), clip.findtext("end")) == ("0", "7")
+
+
+def test_adjacent_subframe_audio_clips_do_not_overlap_after_quantization() -> None:
+    timeline = FullTimeline(
+        project="BRIK",
+        fps=25,
+        segments=[
+            TimelineSegment(
+                id=f"zk{i}",
+                type="zk",
+                text="short",
+                start_sec=start,
+                duration_sec=0.001,
+                wav_path=f"/tmp/zk{i}.wav",
+            )
+            for i, start in enumerate((0.001, 0.002), start=1)
+        ],
+    )
+    root = ET.fromstring(build_xml(timeline).split("\n", 2)[2])
+    clips = root.findall("./sequence/media/audio/track/clipitem")
+    intervals = [(int(c.findtext("start")), int(c.findtext("end"))) for c in clips]
+    assert intervals == [(1, 2), (2, 3)]
+    assert root.findtext("./sequence/duration") == "3"
 
 
 @pytest.mark.parametrize(

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 import logging
 from pathlib import Path
 import re
@@ -9,6 +8,7 @@ import wave
 from xml.etree import ElementTree as ET
 
 from .models import FullTimeline, TimelineSegment
+from .frame_utils import clip_frames, frames
 
 logger = logging.getLogger(__name__)
 
@@ -40,25 +40,6 @@ def _rate_el(parent: ET.Element, fps: int) -> None:
     _sub(rate, "ntsc", "FALSE")
 
 
-def _frames(seconds: float, fps: int) -> int:
-    return math.ceil(seconds * fps)
-
-
-def _source_frames(seconds: float, fps: int) -> int:
-    """Frames of an absolute source position; float noise (10.04 * 25) must not add a frame."""
-    return math.ceil(round(seconds * fps, 6))
-
-
-def _recorded_range(seg: TimelineSegment, fps: int) -> tuple[int, int, int]:
-    """(in, out, full media duration) in frames of a recorded ZK range of the shared recording."""
-    if not seg.source_out_sec > seg.source_in_sec >= 0:
-        raise ValueError(f"{seg.id} has no valid recorded voiceover range for XML export")
-    in_f = _source_frames(seg.source_in_sec, fps)
-    out_f = max(_source_frames(seg.source_out_sec, fps), in_f + 1)
-    full_f = _source_frames(max(seg.audio_source_duration_sec, seg.source_out_sec), fps)
-    return in_f, out_f, full_f
-
-
 def _placeholder_identity(seg: TimelineSegment) -> str:
     return f"RC_BLOCK {seg.block_uid} | {seg.speaker} [{seg.timecode}]"
 
@@ -66,7 +47,7 @@ def _placeholder_identity(seg: TimelineSegment) -> str:
 def _validate_placeholder_identities(timeline: FullTimeline) -> None:
     seen: set[str] = set()
     for seg in timeline.segments:
-        if seg.type not in {"snh", "host"} or not seg.placeholder_path:
+        if seg.type not in {"snh", "host", "life"} or not seg.placeholder_path:
             continue
         if not seg.block_uid or not re.fullmatch(r"[A-Za-z0-9._:-]+", seg.block_uid):
             raise ValueError(f"{seg.id} has no valid canonical block_uid for XML export")
@@ -98,7 +79,7 @@ def _audio_file_el(
     _sub(
         file_el,
         "duration",
-        str(_frames(seg.duration_sec, fps) if duration_frames is None else duration_frames),
+        str(frames(seg.duration_sec, fps) if duration_frames is None else duration_frames),
     )
     sample_rate, bit_depth, channels = _wav_audio_params(seg.wav_path)
     media = _sub(file_el, "media")
@@ -117,7 +98,7 @@ def _video_file_el(
     _sub(file_el, "name", Path(seg.placeholder_path).name)
     _sub(file_el, "pathurl", _path_to_url(seg.placeholder_path))
     _rate_el(file_el, fps)
-    _sub(file_el, "duration", str(_frames(seg.duration_sec, fps)))
+    _sub(file_el, "duration", str(frames(seg.duration_sec, fps)))
     media = _sub(file_el, "media")
     video = _sub(media, "video")
     sc = _sub(video, "samplecharacteristics")
@@ -132,14 +113,14 @@ def build_xml(timeline: FullTimeline) -> str:
         raise ValueError("Translated audio requires final Stage 3 export")
     _validate_placeholder_identities(timeline)
     fps = timeline.fps
-    total_frames = _frames(timeline.total_duration_sec, fps)
+    total_frames = frames(timeline.total_duration_sec, fps)
 
     root = ET.Element("xmeml")
     root.set("version", "5")
 
     seq = ET.SubElement(root, "sequence")
     _sub(seq, "name", timeline.project)
-    _sub(seq, "duration", str(total_frames))
+    sequence_duration = _sub(seq, "duration", str(total_frames))
     _rate_el(seq, fps)
 
     # Timecode
@@ -175,16 +156,16 @@ def build_xml(timeline: FullTimeline) -> str:
     # later clips reference it by id (FCP7 XML: define a file once, then <file id=.../>).
     recorded_files: dict[str, str] = {}
     used_file_ids = {f"file-{s.id}" for s in timeline.segments}
+    cursor = 0
     for seg in timeline.segments:
         if seg.type == "tech":
             continue
 
         if seg.end_sec <= seg.start_sec:
             continue
-        start_f = _frames(seg.start_sec, fps)
-        # Independently rounded boundaries can collapse a valid sub-frame clip.
-        # Preserve it as the smallest duration representable by FCP XML.
-        end_f = max(_frames(seg.end_sec, fps), start_f + 1)
+        bounds = clip_frames(seg, fps, cursor)
+        start_f, end_f = bounds.start, bounds.end
+        cursor = end_f
         dur_f = end_f - start_f
 
         if seg.type == "zk" and seg.wav_path:
@@ -197,7 +178,8 @@ def build_xml(timeline: FullTimeline) -> str:
             _sub(ci, "end", str(end_f))
             recorded = seg.voiceover_kind == "recorded"
             if recorded:
-                in_f, out_f, full_f = _recorded_range(seg, fps)
+                in_f, out_f = bounds.source_in, bounds.source_out
+                full_f = frames(seg.audio_source_duration_sec or seg.source_out_sec, fps)
                 _sub(ci, "in", str(in_f))
                 _sub(ci, "out", str(out_f))
             else:
@@ -230,7 +212,7 @@ def build_xml(timeline: FullTimeline) -> str:
             _sub(st, "trackindex", "1")
             clip_idx += 1
 
-        elif seg.type in {"snh", "host"} and seg.placeholder_path:
+        elif seg.type in {"snh", "host", "life"} and seg.placeholder_path:
             ci = ET.SubElement(vtrack, "clipitem")
             ci.set("id", f"clipitem-{clip_idx}")
             label = _placeholder_identity(seg)
@@ -250,6 +232,7 @@ def build_xml(timeline: FullTimeline) -> str:
             _video_file_el(ci, seg, fps, timeline.width, timeline.height)
             clip_idx += 1
 
+    sequence_duration.text = str(max(total_frames, cursor))
     ET.indent(root, space="  ")
     header = '<?xml version="1.0" encoding="UTF-8"?>\n'
     header += '<!DOCTYPE xmeml PUBLIC "//Apple//DTD XMEML 1.0//EN" '

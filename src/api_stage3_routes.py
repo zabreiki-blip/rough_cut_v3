@@ -64,6 +64,19 @@ class AssemblyIncompleteError(Stage3OperationError):
         return {"error": self.error_code, "blockers": self.blockers, "summary": self.summary}
 
 
+class FrameRateConflict(AssemblyIncompleteError):
+    """Report all mismatches before publishing, including unused viewing sequences."""
+
+    error_code = "fps_conflict"
+
+
+def _parse_exclusions(payload: dict) -> frozenset[str]:
+    value = payload.get("exclude_unused_source_ids", [])
+    if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
+        raise MediaCatalogError("exclude_unused_source_ids must be an array of source ids")
+    return frozenset(value)
+
+
 def _parse_prepare_mode(value: object) -> str:
     if value is None:
         return "draft"
@@ -121,17 +134,11 @@ def _host_catalog(catalog: dict, *, project: str, project_root: Path) -> dict:
     result = deepcopy(catalog)
     for source in result.get("sources", []):
         if isinstance(source, dict):
-            source["container_path"] = _host_path(
-                str(source.get("container_path") or ""),
-                project=project,
-                project_root=project_root,
-            )
-            if source.get("placeholder_path"):
-                source["placeholder_path"] = _host_path(
-                    str(source["placeholder_path"]),
-                    project=project,
-                    project_root=project_root,
-                )
+            for key in ("container_path", "placeholder_path", "audio_path"):
+                if source.get(key):
+                    source[key] = _host_path(
+                        str(source[key]), project=project, project_root=project_root
+                    )
     return result
 
 
@@ -185,29 +192,42 @@ def _media_kind(item: dict) -> str:
     )
 
 
-def _timeline_catalog(catalog: dict) -> dict:
-    """Collapse audio companions while retaining standalone audio sources."""
-
-    result = deepcopy(catalog)
+def _review_pairs(catalog: dict):
+    """Use the same recording for Whisper and XML. Prefer WAV over MP3 over embedded audio."""
     grouped: dict[str, list[dict]] = {}
-    for item in result.get("sources", []):
+    for item in catalog.get("sources", []):
         if not isinstance(item, dict):
             continue
         relative_path = str(item.get("relative_path") or "").strip()
-        if not relative_path:
-            continue
-        key = Path(relative_path).with_suffix("").as_posix().casefold()
-        grouped.setdefault(key, []).append(item)
-    logical_sources = []
+        if relative_path:
+            key = Path(relative_path).with_suffix("").as_posix().casefold()
+            grouped.setdefault(key, []).append(item)
     for items in grouped.values():
         visual = next((item for item in items if _media_kind(item) == "video"), None)
         audio = min(
-            items,
+            (item for item in items if _media_kind(item) == "audio"),
             key=lambda item: (
-                Path(str(item.get("relative_path") or "")).suffix.lower() != ".wav",
-                str(item.get("relative_path") or "").casefold(),
+                Path(item["relative_path"]).suffix.lower() != ".wav",
+                item["relative_path"].casefold(),
             ),
+            default=None,
         )
+        yield visual, audio
+
+
+def _timeline_catalog(catalog: dict) -> dict:
+    result = deepcopy(catalog)
+    logical_sources = []
+    for visual, audio in _review_pairs(result):
+        if visual and audio:
+            visual.update(
+                audio_path=audio.get("container_path")
+                or audio.get("path")
+                or audio["relative_path"],
+                audio_duration_sec=audio.get("duration_sec") or audio.get("duration"),
+                audio_channels=audio.get("audio_channels"),
+                audio_sample_rate=audio.get("audio_sample_rate"),
+            )
         logical_sources.append(visual or audio)
     result["sources"] = logical_sources
     return result
@@ -259,30 +279,9 @@ def _register_review_sources(catalog: dict, paths: dict, services: ModuleType) -
 
     source_store, _match_store = services._sync_stores(paths)
     existing = source_store.list()
-    grouped: dict[str, list[dict]] = {}
-    for item in catalog.get("sources", []):
-        if not isinstance(item, dict):
-            continue
-        relative_path = str(item.get("relative_path") or "").strip()
-        if relative_path:
-            key = Path(relative_path).with_suffix("").as_posix().casefold()
-            grouped.setdefault(key, []).append(item)
-
     registered = []
-    for items in grouped.values():
-        videos = [item for item in items if _media_kind(item) == "video"]
-        audios = sorted(
-            (item for item in items if _media_kind(item) == "audio"),
-            key=lambda candidate: (
-                Path(
-                    str(candidate.get("name") or candidate.get("relative_path") or "")
-                ).suffix.lower()
-                != ".wav",
-                str(candidate.get("relative_path") or "").casefold(),
-            ),
-        )
-        visual = videos[0] if videos else None
-        audio = audios[0] if audios else visual
+    for visual, companion in _review_pairs(catalog):
+        audio = companion or visual
         item = visual or audio
         if item is None or audio is None:
             continue
@@ -325,6 +324,14 @@ def _register_review_sources(catalog: dict, paths: dict, services: ModuleType) -
         )
         speaker_hint = " ".join(speaker_hint.replace("_", " ").split()) or Path(name).stem
         source_payload = bound_source.to_dict() if bound_source is not None else {}
+        # A later scan can find a new sidecar or a replacement for the old recording.
+        # Preserve a separately configured Premiere guide outside this viewing pair.
+        custom_guide = (
+            bound_source is not None
+            and bool(bound_source.guide_audio)
+            and Path(bound_source.guide_audio).with_suffix("").as_posix().casefold()
+            != Path(relative_path).with_suffix("").as_posix().casefold()
+        )
         source_payload.update(
             {
                 "id": bound_source.id if bound_source is not None else source_id,
@@ -352,13 +359,13 @@ def _register_review_sources(catalog: dict, paths: dict, services: ModuleType) -
                 # project-local viewing; no Premiere guide export is required.
                 "guide_audio": (
                     bound_source.guide_audio
-                    if bound_source is not None and bound_source.guide_audio
+                    if bound_source is not None and custom_guide
                     else guide_audio
                 ),
                 "media_path": relative_path,
                 "media_fingerprint": (
                     bound_source.media_fingerprint
-                    if bound_source is not None and bound_source.guide_audio
+                    if bound_source is not None and custom_guide
                     else audio.get("fingerprint") or ""
                 ),
                 "metadata": {
@@ -543,6 +550,9 @@ def _plan_with_mapping(
     source_store, _match_store = services._sync_stores(paths)
     sync_sources = [source.to_dict() for source in source_store.list()]
     host_catalog = _host_catalog(logical_catalog, project=project, project_root=paths["root"])
+    for source in host_catalog["sources"]:
+        if _media_kind(source) == "audio":
+            source["fps"] = timeline_data.get("fps") or 25
     mapping = map_catalog_to_timeline(timeline_data, {"sources": sync_sources}, host_catalog)
     _annotate_media_kinds(mapping, host_catalog)
     host_timeline = _host_timeline_paths(timeline_data, project=project, project_root=paths["root"])
@@ -550,8 +560,45 @@ def _plan_with_mapping(
     return mapping, host_catalog, host_timeline, plan
 
 
+def _fps_conflicts(host_catalog: dict, mapping, plan: dict, fps: int) -> list[dict]:
+    used = {
+        str(item["source"]["source_id"])
+        for item in plan["items"]
+        if item["status"] == "ready" and item["type"] in {"snh", "host", "life"}
+    }
+    used_media = {str(mapping.details.get(key, {}).get("media_source_id") or key) for key in used}
+    conflicts = []
+    for source in host_catalog["sources"]:
+        if _media_kind(source) == "audio" or source.get("fps") is None:
+            continue
+        rate = float(source["fps"])
+        if rate == fps:
+            continue
+        media_id = source["source_id"]
+        name = source.get("relative_path") or source.get("name") or source.get("path") or media_id
+        in_use = media_id in used_media
+        usage = "в монтаже" if in_use else "вне монтажа"
+        conflicts.append(
+            {
+                "reason": "fps_conflict",
+                "source_id": media_id,
+                "name": name,
+                "fps": rate,
+                "timeline_fps": fps,
+                "used": in_use,
+                "detail": f"{name} — {rate:g} fps, {usage}. Таймлайн {fps} fps.",
+            }
+        )
+    return conflicts
+
+
 def _perform_prepare(
-    project: str, services: ModuleType, *, progress=None, mode: str = "draft"
+    project: str,
+    services: ModuleType,
+    *,
+    progress=None,
+    mode: str = "draft",
+    exclusions: frozenset[str] = frozenset(),
 ) -> dict:
     paths = services._ensure_project(project)
     if not (paths["work"] / "full_timeline.json").is_file():
@@ -573,6 +620,11 @@ def _perform_prepare(
     catalog = _scan_project_media(project, paths, services)
     logical_catalog = _timeline_catalog(catalog)
     if not logical_catalog.get("sources"):
+        if any(segment.get("translation_audio") for segment in timeline_data.get("segments", [])):
+            raise Stage3OperationError(
+                "Активный перевод требует просмотровки. Добавьте просмотровку и повторите подготовку.",
+                409,
+            )
         # No viewings: nothing can be mapped, so every sync segment is "unmapped_source"
         # for the completeness check, while the draft report keeps its legacy shape.
         host_timeline = _host_timeline_paths(
@@ -615,6 +667,18 @@ def _perform_prepare(
     mapping, host_catalog, host_timeline, plan = _plan_with_mapping(
         project, services, paths, timeline_data, logical_catalog
     )
+    conflicts = _fps_conflicts(host_catalog, mapping, plan, int(host_timeline.get("fps") or 25))
+    excluded = {item["source_id"] for item in conflicts if not item["used"]} & exclusions
+    if any(item["source_id"] not in excluded for item in conflicts):
+        raise FrameRateConflict(conflicts, plan["summary"])
+    if excluded:
+        host_catalog["sources"] = [
+            item for item in host_catalog["sources"] if item["source_id"] not in excluded
+        ]
+        for key, detail in mapping.details.items():
+            if detail.get("media_source_id") in excluded:
+                mapping.catalog.pop(key, None)
+                detail.update(status="excluded", reason="fps_conflict")
     resolve = _container_resolver(project, paths["root"])
     blockers = validate_plan_complete(
         plan,
@@ -704,6 +768,12 @@ def _perform_prepare(
         "filename": filename,
         "download_url": f"/stage3/export/xml?project={project}&build_id={build_id}",
         "media_count": len(host_catalog.get("sources", [])),
+        "excluded_sources": conflicts,
+        "silent_sources": [
+            item.get("relative_path") or item.get("name") or item["source_id"]
+            for item in host_catalog["sources"]
+            if item.get("has_audio") is False and not item.get("audio_path")
+        ],
         "audio_count": sum(
             1
             for item in catalog.get("sources", [])
@@ -736,7 +806,7 @@ def _compute_plan(
         media_catalog = _scan_project_media(project, paths, services)
     logical_catalog = _timeline_catalog(media_catalog)
     if logical_catalog.get("sources"):
-        mapping, _host_catalog_, _host_timeline, plan = _plan_with_mapping(
+        mapping, host_catalog, _host_timeline, plan = _plan_with_mapping(
             project, services, paths, timeline_data, logical_catalog
         )
         resolve = _container_resolver(project, paths["root"])
@@ -745,6 +815,9 @@ def _compute_plan(
             catalog=mapping.catalog,
             path_exists=lambda p: os.path.exists(resolve(p)),
             path_resolver=resolve,
+        )
+        blockers.extend(
+            _fps_conflicts(host_catalog, mapping, plan, int(timeline_data.get("fps") or 25))
         )
     else:
         host_timeline = _host_timeline_paths(
@@ -985,6 +1058,7 @@ def _run_job(
     active_projects: set[str],
     services: ModuleType,
     mode: str = "draft",
+    exclusions: frozenset[str] = frozenset(),
 ) -> None:
     def progress(value: int, message: str) -> None:
         _update_job(job_id, jobs, jobs_lock, services, progress=value, message=message)
@@ -1007,7 +1081,9 @@ def _run_job(
         result = (
             _perform_scan(project, services, recursive=recursive, progress=progress)
             if kind == "scan"
-            else _perform_prepare(project, services, progress=progress, mode=mode)
+            else _perform_prepare(
+                project, services, progress=progress, mode=mode, exclusions=exclusions
+            )
         )
         _update_job(
             job_id,
@@ -1037,7 +1113,11 @@ def _run_job(
             error_code=exc.error_code,
             error_status=exc.status_code,
             http_status=exc.status_code,
-            message=f"Сборка без пропусков невозможна: блокеров {len(exc.blockers)}",
+            message=(
+                "Проверьте частоту кадров просмотровок"
+                if isinstance(exc, FrameRateConflict)
+                else f"Сборка без пропусков невозможна: блокеров {len(exc.blockers)}"
+            ),
             blockers=exc.blockers,
             summary=exc.summary,
             mode=mode,
@@ -1116,6 +1196,7 @@ def _start_job(
         if not isinstance(recursive, bool):
             raise MediaCatalogError("recursive must be a boolean")
         mode = _parse_prepare_mode(payload.get("mode")) if kind == "prepare" else "draft"
+        exclusions = _parse_exclusions(payload)
     except (MediaCatalogError, ValueError) as exc:
         return services._json_error(str(exc), 400)
     if kind == "prepare":
@@ -1146,6 +1227,7 @@ def _start_job(
                 active_projects,
                 services,
                 mode,
+                exclusions,
             ),
             daemon=True,
         )
@@ -1241,7 +1323,12 @@ def _live_timeline(
 
 
 def _latest_build_view(
-    builds_dir: Path, latest_id: str, live: dict | None, issue: dict | None
+    builds_dir: Path,
+    latest_id: str,
+    live: dict | None,
+    issue: dict | None,
+    project_root: Path | None = None,
+    path_resolver=None,
 ) -> dict:
     """Latest build with its freshness against the live timeline inputs."""
 
@@ -1264,6 +1351,9 @@ def _latest_build_view(
         reasons = []
     else:
         reasons = stage3_builds.build_stale_reasons(build, live["inputs"])
+    if project_root is not None:
+        reasons.extend(stage3_builds.build_media_stale_reasons(build, project_root, path_resolver))
+        reasons = sorted(set(reasons))
     return {
         "build_id": build["build_id"],
         "mode": build.get("mode"),
@@ -1398,7 +1488,14 @@ def _perform_status(project: str, jobs: dict, jobs_lock, services: ModuleType) -
 
     latest_id = _latest_build_id(builds_dir)
     if latest_id:
-        build = _latest_build_view(builds_dir, latest_id, live, issue)
+        build = _latest_build_view(
+            builds_dir,
+            latest_id,
+            live,
+            issue,
+            paths["root"],
+            _container_resolver(project, paths["root"]),
+        )
     else:
         build = {
             "build_id": None,
@@ -1556,7 +1653,9 @@ def register_stage3_routes(app: Flask, services: ModuleType) -> None:
             if gate:
                 return gate
             with _project_transition(project, services):
-                result = _perform_prepare(project, services, mode=mode)
+                result = _perform_prepare(
+                    project, services, mode=mode, exclusions=_parse_exclusions(payload)
+                )
         except AssemblyIncompleteError as exc:
             return jsonify({"ok": False, **exc.payload()}), exc.status_code
         except stage3_builds.BuildInvariantError as exc:
@@ -1614,7 +1713,14 @@ def register_stage3_routes(app: Flask, services: ModuleType) -> None:
             latest_view = None
             if latest_id:
                 live, issue = _live_timeline(project, services, paths)
-                latest_view = _latest_build_view(builds_dir, latest_id, live, issue)
+                latest_view = _latest_build_view(
+                    builds_dir,
+                    latest_id,
+                    live,
+                    issue,
+                    paths["root"],
+                    _container_resolver(project, paths["root"]),
+                )
             history = [
                 {
                     "build_id": build["build_id"],
@@ -1652,6 +1758,11 @@ def register_stage3_routes(app: Flask, services: ModuleType) -> None:
                 return services._json_error(f"build {requested_build_id} not found", 404)
             current = _current_timeline_inputs(project, services, paths)
             stale = current is None or not stage3_builds.build_is_current(build, current)
+            stale = stale or bool(
+                stage3_builds.build_media_stale_reasons(
+                    build, paths["root"], _container_resolver(project, paths["root"])
+                )
+            )
             return _send_build_xml(builds_dir, build, services, stale=stale)
         timeline_path = paths["work"] / "full_timeline.json"
         try:
@@ -1694,6 +1805,15 @@ def register_stage3_routes(app: Flask, services: ModuleType) -> None:
                 return services._json_error(
                     "stage3_rebuild_required: stale build — таймлайн изменился после "
                     "подготовки Stage 3, подготовьте XML заново",
+                    409,
+                )
+            media_stale = stage3_builds.build_media_stale_reasons(
+                latest, paths["root"], _container_resolver(project, paths["root"])
+            )
+            if media_stale:
+                return services._json_error(
+                    "stage3_rebuild_required: изменились или отсутствуют медиафайлы. "
+                    "Проверьте исходники и подготовьте XML заново.",
                     409,
                 )
             return _send_build_xml(builds_dir, latest, services, stale=False)

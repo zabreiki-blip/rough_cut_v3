@@ -169,7 +169,10 @@ projects/<project>/work/full_timeline.json
 
 Docker устанавливает `faster-whisper` и хранит модели в named volume
 `whisper_cache`. При локальном запуске на нативном Apple Silicon setup устанавливает
-`mlx-whisper`; адаптер выбирается автоматически.
+`mlx-whisper`; адаптер выбирается автоматически. Если в `SYNC_WHISPER_MODEL`
+указан путь к модели MLX на Mac, задайте в `.env` отдельную модель для Docker,
+например `SYNC_WHISPER_DOCKER_MODEL=small`. При пустом значении контейнер
+использует общую настройку `SYNC_WHISPER_MODEL`.
 
 Изолированный Whisper worker переиспользует загруженную модель между
 последовательными заданиями и автоматически пересоздаётся после ошибки или
