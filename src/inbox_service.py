@@ -5,6 +5,9 @@ import hashlib
 import json
 from pathlib import Path
 from typing import Any, Iterable, Literal
+import unicodedata
+
+from atomic_io import atomic_write_json
 
 
 SCENARIO_EXTENSIONS = frozenset({".doc", ".docx", ".md", ".txt"})
@@ -27,7 +30,9 @@ VIDEO_EXTENSIONS = frozenset(
 AUDIO_EXTENSIONS = frozenset({".mp3", ".wav"})
 REVIEW_EXTENSIONS = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
 
-InboxKind = Literal["scenario", "video", "audio"]
+VOICEOVER_EXTENSIONS = AUDIO_EXTENSIONS
+
+InboxKind = Literal["scenario", "video", "audio", "voiceover"]
 
 
 @dataclass(frozen=True)
@@ -59,12 +64,81 @@ def _is_relative_to(path: Path, root: Path) -> bool:
     return True
 
 
+def _nfc_fold(name: str) -> str:
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def resolve_inbox_dir(root: Path, *names: str) -> Path:
+    """Return the existing directory ``root/names`` tolerating NFC/NFD spelling.
+
+    macOS volumes (and archives made there) may store Cyrillic folder names in
+    NFD, while Linux compares names byte-wise. When the literal path is absent,
+    each component is matched by its NFC form; if nothing matches the literal
+    (NFC) path is returned so callers may still create it.
+    """
+
+    current = root
+    for name in names:
+        literal = current / name
+        if literal.exists():
+            current = literal
+            continue
+        match = None
+        if current.is_dir():
+            try:
+                for child in sorted(current.iterdir(), key=lambda item: item.name):
+                    if _nfc_fold(child.name) == _nfc_fold(name):
+                        match = child
+                        break
+            except OSError:
+                match = None
+        current = match if match is not None else literal
+    return current
+
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as source:
         while chunk := source.read(1024 * 1024):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _cached_sha256(
+    path: Path,
+    relative_path: str,
+    stat: Any,
+    cache: dict[str, Any] | None,
+    cache_out: dict[str, Any] | None,
+) -> str:
+    """Content hash reused while (path, size, mtime_ns) are unchanged."""
+
+    if cache is None or cache_out is None:
+        return _sha256(path)
+    entry = cache.get(relative_path)
+    if (
+        isinstance(entry, dict)
+        and entry.get("size") == stat.st_size
+        and entry.get("mtime_ns") == stat.st_mtime_ns
+        and isinstance(entry.get("sha256"), str)
+    ):
+        digest = entry["sha256"]
+    else:
+        digest = _sha256(path)
+    cache_out[relative_path] = {
+        "size": stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
+        "sha256": digest,
+    }
+    return digest
+
+
+def _load_hash_cache(path: Path) -> dict[str, Any]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
 
 
 def _safe_files(
@@ -107,6 +181,8 @@ def _discover_category(
     extensions: frozenset[str],
     default_kind: InboxKind,
     hash_content: bool = True,
+    hash_cache: dict[str, Any] | None = None,
+    hash_cache_out: dict[str, Any] | None = None,
 ) -> list[InboxFile]:
     # Locations are ordered by preference. This makes a copy placed in the new,
     # user-facing folder canonical while preserving visibility of legacy inputs.
@@ -124,7 +200,9 @@ def _discover_category(
                 stat = path.stat()
                 relative_path = path.relative_to(safe_root).as_posix()
                 if hash_content:
-                    identity_hash = _sha256(path)
+                    identity_hash = _cached_sha256(
+                        path, relative_path, stat, hash_cache, hash_cache_out
+                    )
                 else:
                     identity = json.dumps(
                         {
@@ -147,7 +225,7 @@ def _discover_category(
                 continue
             extension = path.suffix.lower()
             kind: InboxKind = default_kind
-            if default_kind != "scenario":
+            if default_kind not in ("scenario", "voiceover"):
                 kind = "audio" if extension in AUDIO_EXTENSIONS else "video"
             by_fingerprint[fingerprint] = InboxFile(
                 file_id=f"inbox_{identity_hash[:20]}",
@@ -193,7 +271,7 @@ def discover_project_inbox(project_root: Path) -> dict[str, Any]:
     root = project_root.resolve()
     scenarios = _discover_category(
         (
-            (root / "ЗАГРУЗИТЬ" / "Сценарии", "upload"),
+            (resolve_inbox_dir(root, "ЗАГРУЗИТЬ", "Сценарии"), "upload"),
             (root / "input", "legacy"),
         ),
         project_root=root,
@@ -202,7 +280,7 @@ def discover_project_inbox(project_root: Path) -> dict[str, Any]:
     )
     reviews = _discover_category(
         (
-            (root / "ЗАГРУЗИТЬ" / "Просмотровки", "upload"),
+            (resolve_inbox_dir(root, "ЗАГРУЗИТЬ", "Просмотровки"), "upload"),
             (root / "media" / "reviews", "legacy"),
         ),
         project_root=root,
@@ -210,7 +288,25 @@ def discover_project_inbox(project_root: Path) -> dict[str, Any]:
         default_kind="video",
         hash_content=False,
     )
+    # Recordings are large: their hashes are cached by (path, size, mtime_ns).
+    cache_path = root / "work" / "inbox_hash_cache.json"
+    hash_cache = _load_hash_cache(cache_path)
+    hash_cache_out: dict[str, Any] = {}
+    voiceovers = _discover_category(
+        ((resolve_inbox_dir(root, "ЗАГРУЗИТЬ", "Закадр"), "upload"),),
+        project_root=root,
+        extensions=VOICEOVER_EXTENSIONS,
+        default_kind="voiceover",
+        hash_cache=hash_cache,
+        hash_cache_out=hash_cache_out,
+    )
+    if hash_cache_out != hash_cache:
+        try:
+            atomic_write_json(cache_path, hash_cache_out)
+        except OSError:
+            pass  # the cache is an optimization only
     return {
         "scenario_files": [item.to_dict() for item in scenarios],
         "review_files": [item.to_dict() for item in reviews],
+        "voiceover_files": [item.to_dict() for item in voiceovers],
     }

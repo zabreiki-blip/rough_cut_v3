@@ -2,7 +2,7 @@
 // utilities, HTTP wrappers, formatting, the confirm dialog and the
 // busy/action-availability reconciliation that touches every button.
 
-import { ids, toastContainer, appState } from "./state.js";
+import { ids, toastContainer, appState, defaults } from "./state.js";
 
 export function now() {
   return new Date().toLocaleTimeString("ru-RU");
@@ -57,6 +57,7 @@ export function setBusy(state) {
     button.disabled = state;
   });
   if (!state) updateActionAvailability();
+  else renderNextAction();
 }
 
 function isNormalizationConfirmed() {
@@ -64,7 +65,7 @@ function isNormalizationConfirmed() {
 }
 
 export function updateActionAvailability() {
-  if (busy) return;
+  if (busy) { renderNextAction(); return; }
   const hasDraft = Boolean(
     appState.normalization && Array.isArray(appState.normalization.blocks) && appState.normalization.blocks.length > 0
   );
@@ -98,13 +99,17 @@ export function updateActionAvailability() {
       || (ids.sync_asr_engine?.value || "local") === "cloud";
   }
   if (ids.sync_asr_engine) ids.sync_asr_engine.disabled = appState.syncJobRunning;
+  if (ids.sync_audio_verify) {
+    ids.sync_audio_verify.disabled = appState.syncJobRunning
+      || (ids.sync_asr_engine?.value || "local") !== "cloud";
+  }
   if (ids.btn_tts_cancel) {
     ids.btn_tts_cancel.hidden = !["queued", "running", "cancelling"].includes(appState.currentTtsJobStatus);
   }
   if (ids.btn_tts) {
     ids.btn_tts.textContent = ["interrupted", "cancelled", "failed"].includes(appState.currentTtsJobStatus)
       ? "Продолжить озвучку"
-      : "TTS";
+      : "Создать озвучку";
   }
   document.querySelectorAll("[data-action='confirm-sync-match']").forEach((button) => {
     button.disabled = blocked || appState.syncJobRunning;
@@ -120,6 +125,51 @@ export function updateActionAvailability() {
   } else if (ids.btn_export_xml) {
     ids.btn_export_xml.disabled = !appState.timelineReady || appState.stage3JobRunning;
   }
+  renderNextAction();
+}
+
+// Guidance navigates to existing guarded controls; it never starts a job or confirms data.
+export function renderNextAction() {
+  const text = document.getElementById("project_next_text");
+  const button = document.getElementById("project_next_action");
+  if (!text || !button) return;
+  const confirmed = isNormalizationConfirmed();
+  const blocks = appState.normalization?.blocks || [];
+  let tab = "normalization", target = "normalization_scenario_select", label = "Выбрать сценарий";
+  let message = "Выберите сценарий и нажмите «Нормализовать». Записи добавьте в папку проекта. Редакции доступны параллельно.";
+  if (blocks.length && !confirmed) {
+    target = "btn_confirm_normalization"; label = "Проверить сценарий";
+    message = "Проверьте блоки и подтвердите сценарий. Озвучка и сборка откроются после подтверждения.";
+  } else if (confirmed) {
+    const build = appState.stage3Status?.build || {};
+    if (build.build_id && build.is_current === true) {
+      tab = "assembly"; target = "premiere_import_help"; label = "Как открыть в Premiere";
+      message = "Импортируйте XML в Premiere. Перед монтажом проверьте актуальность сборки и пропуски ниже.";
+    } else if (appState.timelineReady) {
+      tab = "assembly"; target = "btn_export_xml"; label = "К скачиванию XML";
+      message = "Таймлайн готов. Выберите режим и скачайте XML для Premiere; черновик может содержать пропуски.";
+    } else if (appState.voiceReady === true || !blocks.some(block => block.type === "voiceover")) {
+      tab = "assembly"; target = "btn_build_timeline"; label = "К сборке таймлайна";
+      message = "Озвучка готова. Проверьте реплики героев и соберите таймлайн; нерешённые фрагменты будут видны в сборке.";
+    } else {
+      tab = "voiceover"; target = "btn_tts"; label = "К озвучке";
+      message = "Сценарий подтверждён. Создайте озвучку или подключите запись диктора, затем проверьте аудиофайлы.";
+    }
+  }
+  const working = busy || appState.stage3JobRunning || appState.syncJobRunning || ["queued", "running", "cancelling"].includes(appState.currentTtsJobStatus);
+  if (working) message = "Задача выполняется. Дождитесь результата; прогресс и ошибки показаны на соответствующем этапе.";
+  text.textContent = message;
+  button.textContent = label;
+  button.disabled = Boolean(working);
+  button.onclick = () => {
+    if (button.disabled) return;
+    // Click the tab so its normal refresh hooks run too.
+    const tabButton = document.querySelector(`[data-tab="${tab}"]`);
+    if (tabButton) tabButton.click(); else openTab(tab);
+    const control = document.getElementById(target);
+    control?.scrollIntoView({block: "center", behavior: "smooth"});
+    control?.focus();
+  };
 }
 
 export function formData() {
@@ -149,14 +199,16 @@ export function syncTtsStyleAvailability() {
   const enabled = ids.provider.value !== "macos";
   ids.tts_style.disabled = !enabled;
   if (ids.tts_style_field) ids.tts_style_field.classList.toggle("is-disabled", !enabled);
-  if (ids.tts_style_hint) {
-    const isMai = ids.provider.value === "microsoft/mai-voice-2";
-    ids.tts_style_hint.textContent = !enabled
-      ? "Локальный macOS TTS не поддерживает режиссёрские инструкции."
-      : isMai
-        ? "MAI переводит описание в ближайший Azure-стиль; можно явно указать style:cheerful."
-        : "Gemini получает описание как режиссёрскую инструкцию к каждому блоку."
-  }
+  if (!ids.tts_style_hint) return;
+  const model = defaults.tts_models?.find(({id}) => id === ids.provider.value);
+  const hints = {
+    azure: "MAI использует ближайший доступный Azure-стиль речи.",
+    instructions: "Инструкция по подаче передаётся модели вместе с текстом.",
+    tags: "HeyGen распознаёт только поддерживаемые аудиотеги в квадратных скобках, например [sad] или [whispers].",
+  };
+  ids.tts_style_hint.textContent = !enabled
+    ? "Локальный macOS TTS не поддерживает режиссёрские инструкции."
+    : (hints[model?.style] || "Стиль подачи зависит от выбранной модели.");
 }
 
 export function isLikelySafePath(pathValue) {
@@ -191,15 +243,17 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = FETCH_TIMEOUT_MS)
   }
 }
 
-export async function postJSON(url, payload) {
+export async function postJSON(url, payload, timeoutMs = FETCH_TIMEOUT_MS) {
   const response = await fetchWithTimeout(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
-  });
+  }, timeoutMs);
   const data = await response.json().catch(() => ({}));
   if (!response.ok || data.ok === false) {
-    throw new Error(data.error || JSON.stringify(data));
+    const error = new Error(data.error || JSON.stringify(data));
+    error.status = response.status;
+    throw error;
   }
   return data.result || {};
 }
@@ -229,12 +283,22 @@ export async function requestJSON(url, method, payload) {
   if (!response.ok || data.ok === false) {
     const plainText = raw && !raw.trimStart().startsWith("<") ? raw.trim().slice(0, 500) : "";
     const detail = data.message || data.error || plainText;
-    throw new Error(detail || `HTTP ${response.status}: сервер прервал запрос без JSON-ответа`);
+    const failure = new Error(detail || `HTTP ${response.status}: сервер прервал запрос без JSON-ответа`);
+    failure.status = response.status;
+    // Structured reasons (e.g. 422 confirmation issues) stay available to callers.
+    failure.payload = data;
+    throw failure;
   }
   if (raw && Object.keys(data).length === 0) {
     throw new Error(`HTTP ${response.status}: сервер вернул некорректный JSON`);
   }
   return data.result !== undefined ? data.result : data;
+}
+
+// Subscribers keep read-only readiness in sync without a reverse module import.
+const projectInputsListeners = new Set();
+export function onProjectInputsChanged(listener) {
+  projectInputsListeners.add(listener);
 }
 
 export async function optionalRequestJSON(url, method, payload) {
@@ -254,6 +318,10 @@ export async function optionalRequestJSON(url, method, payload) {
     const error = new Error(data.message || data.error || plainText || `HTTP ${response.status}`);
     error.status = response.status;
     throw error;
+  }
+  // Every completed sync edit/job reloads this document, including LIFE assignments.
+  if (String(url).split("?")[0] === "/stage2/sync-matches" && options.method === "GET") {
+    for (const listener of projectInputsListeners) listener();
   }
   return {
     available: true,
@@ -282,6 +350,21 @@ export const sourceLabels = {
   llm: "LLM", manual: "исправлено вручную", correction: "ручное обучение",
   unknown: "не определено",
 };
+
+// Per-block readiness (recorded range OR TTS wav) from the /stage1/status `voiceover`
+// object. `counted: false` means an old status without it: callers fall back to zkN.wav.
+export function readyBlocksSummary(status) {
+  const voice = status && status.voiceover;
+  if (!voice || typeof voice.total !== "number") {
+    return { counted: false, ready: 0, total: 0, recorded: 0, missing: [], text: "" };
+  }
+  const ready = Number(voice.ready || 0);
+  const total = Number(voice.total || 0);
+  const recorded = Number(voice.recorded || 0);
+  const missing = Array.isArray(voice.missing) ? voice.missing : [];
+  const suffix = recorded > 0 ? ` (по записи диктора: ${recorded})` : "";
+  return { counted: true, ready, total, recorded, missing, text: `Готово блоков: ${ready} из ${total}${suffix}` };
+}
 
 export function escaped(value) {
   return String(value == null ? "" : value)

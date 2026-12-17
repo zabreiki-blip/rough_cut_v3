@@ -1,6 +1,9 @@
 from dataclasses import dataclass
 import os
+from decimal import Decimal, InvalidOperation
 from collections.abc import Mapping
+
+DEFAULT_OPENROUTER_TTS_MODEL = "microsoft/mai-voice-2.1"
 
 
 @dataclass
@@ -29,6 +32,8 @@ class Settings:
     macos_command_timeout: int
     project_name: str
     max_zk_blocks: int
+    # 0 = derive max_tokens per request (see openrouter_limits.resolve_max_tokens).
+    openrouter_max_tokens: int = 0
 
 
 def validate_env(environ: Mapping[str, str] | None = None) -> list[str]:
@@ -49,6 +54,42 @@ def validate_env(environ: Mapping[str, str] | None = None) -> list[str]:
             range_text = f"{minimum}..{maximum}" if maximum is not None else f">={minimum}"
             warnings.append(f"{name} must be {range_text}; the value will be adjusted")
 
+    def nonnegative_decimal(name: str) -> Decimal | None:
+        raw = str(env.get(name, "")).strip()
+        if not raw:
+            return None
+        try:
+            value = Decimal(raw)
+        except InvalidOperation:
+            warnings.append(f"{name} must be a non-negative decimal; the default will be used")
+            return None
+        if not value.is_finite() or value < 0:
+            warnings.append(f"{name} must be a non-negative decimal; the default will be used")
+            return None
+        return value
+
+    final_review_timeout = str(env.get("FINAL_REVIEW_TIMEOUT_SECONDS", "")).strip()
+    if final_review_timeout:
+        try:
+            deadline = int(final_review_timeout)
+        except ValueError:
+            warnings.append(
+                "FINAL_REVIEW_TIMEOUT_SECONDS must be a positive integer; the default 7200 will be used"
+            )
+        else:
+            if deadline <= 0:
+                warnings.append(
+                    "FINAL_REVIEW_TIMEOUT_SECONDS must be a positive integer; the default 7200 will be used"
+                )
+
+    cost_limit = nonnegative_decimal("ROUGH_CUT_MAX_USD_PER_JOB")
+    asr_estimate = nonnegative_decimal("ROUGH_CUT_CLOUD_ASR_USD_PER_MINUTE_ESTIMATE")
+    if cost_limit is not None and cost_limit > 0 and (asr_estimate is None or asr_estimate <= 0):
+        warnings.append(
+            "ROUGH_CUT_CLOUD_ASR_USD_PER_MINUTE_ESTIMATE must be positive when "
+            "ROUGH_CUT_MAX_USD_PER_JOB is positive"
+        )
+
     provider = str(env.get("TTS_PROVIDER", "openrouter")).strip().lower()
     if provider not in {"openrouter", "macos"}:
         warnings.append("TTS_PROVIDER must be openrouter or macos")
@@ -64,6 +105,8 @@ def validate_env(environ: Mapping[str, str] | None = None) -> list[str]:
         warnings.append("MACOS_CONNECTOR_URL must start with http:// or https://")
 
     integer("MAX_ZK_BLOCKS", 1)
+    integer("OPENROUTER_MAX_TOKENS", 1)
+    integer("SYNC_CLOUD_ASR_MAX_TOKENS", 1)
     integer("OPENROUTER_TTS_SAMPLE_RATE", 8000, 192000)
     integer("MACOS_TTS_RATE", 80, 420)
     integer("MACOS_TTS_SAMPLE_RATE", 8000, 192000)
@@ -82,6 +125,14 @@ def get_settings() -> Settings:
         max_blocks = 40
     if max_blocks < 1:
         max_blocks = 40
+
+    max_tokens_raw = os.getenv("OPENROUTER_MAX_TOKENS", "").strip()
+    try:
+        openrouter_max_tokens = int(max_tokens_raw) if max_tokens_raw else 0
+    except ValueError:
+        openrouter_max_tokens = 0
+    if openrouter_max_tokens < 1:
+        openrouter_max_tokens = 0
 
     sample_rate_raw = os.getenv("OPENROUTER_TTS_SAMPLE_RATE", "24000").strip()
     try:
@@ -136,16 +187,16 @@ def get_settings() -> Settings:
         ).strip(),
         openrouter_tts_model=os.getenv(
             "OPENROUTER_TTS_MODEL",
-            "microsoft/mai-voice-2",
+            DEFAULT_OPENROUTER_TTS_MODEL,
         ).strip(),
-        openrouter_tts_voice=os.getenv("OPENROUTER_TTS_VOICE", "ru-RU-Masha:MAI-Voice-2").strip(),
+        openrouter_tts_voice=os.getenv("OPENROUTER_TTS_VOICE", "ru-RU-Masha:MAI-Voice-2.1").strip(),
         openrouter_tts_voice_female=os.getenv(
             "OPENROUTER_TTS_VOICE_FEMALE",
-            "ru-RU-Masha:MAI-Voice-2",
+            "ru-RU-Masha:MAI-Voice-2.1",
         ).strip(),
         openrouter_tts_voice_male=os.getenv(
             "OPENROUTER_TTS_VOICE_MALE",
-            "ru-RU-Lev:MAI-Voice-2",
+            "ru-RU-Lev:MAI-Voice-2.1",
         ).strip(),
         openrouter_tts_sample_rate=sample_rate,
         openrouter_gemini_tts_voice=os.getenv("OPENROUTER_GEMINI_TTS_VOICE", "Aoede").strip(),
@@ -166,4 +217,5 @@ def get_settings() -> Settings:
         macos_command_timeout=macos_command_timeout,
         project_name=os.getenv("PROJECT_NAME", "rough_cut_v3").strip(),
         max_zk_blocks=max_blocks,
+        openrouter_max_tokens=openrouter_max_tokens,
     )

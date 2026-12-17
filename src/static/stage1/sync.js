@@ -2,6 +2,7 @@
 // СНХ-matching jobs, and the manual review/confirm UI for matches.
 
 import { ids, appState, project } from "./state.js";
+import { renderSourceControls, renderTranslatedControls, bindTranslatedSync, stopTranslatedPreview } from "./translated_sync.js";
 import {
   toast, appendLog, formatMediaDuration, escaped, updateActionAvailability,
   isTransientPollingError, pollingBackoffMs, optionalRequestJSON, safely,
@@ -9,6 +10,8 @@ import {
 
 let syncMatches = [];
 let syncMatchesRevision = 0;
+let staleLifeIds = new Set();
+let staleConfirmationIds = new Set();
 let currentSyncJobId = "";
 let syncPollTimer = null;
 let syncPollFailures = 0;
@@ -30,6 +33,13 @@ function normalizedMatchStatus(value) {
   return status;
 }
 
+// A confirmed match whose word times were retimed under kept manual boundaries is
+// not ready for the build: it goes back to the review queue until re-confirmed.
+function retimePendingReview(match) {
+  return Boolean(match?.metadata?.retime_pending_review)
+    && normalizedMatchStatus(match.status) === "confirmed";
+}
+
 function matchCandidate(match) {
   const alternatives = Array.isArray(match.alternatives) ? match.alternatives : [];
   const nested = match.candidate || match.best_candidate || alternatives[0] || {};
@@ -42,6 +52,8 @@ function matchCandidate(match) {
       value[key] = match[key];
     }
   });
+  value.document_cue_id = match.metadata?.retime_pending_review
+    ? undefined : (match.metadata?.document_cue_id || undefined);
   return value;
 }
 
@@ -70,6 +82,11 @@ function candidateSource(candidate) {
 function syncAudioUrl(sourceId) {
   if (!sourceId) return "";
   return `/stage2/sync-sources/${encodeURIComponent(sourceId)}/audio?project=${encodeURIComponent(project)}`;
+}
+
+function guidePlaybackSecond(sourceId, sequenceSecond) {
+  const source = candidateSource({ source_id: sourceId });
+  return Math.max(0, Number(sequenceSecond) - Number(source.guide_offset_sec || 0));
 }
 
 function matchBlock(match) {
@@ -148,6 +165,7 @@ function renderSyncSourcesList() {
           </label>
           <button type="button" class="btn btn-sm btn-accent" data-action="save-sync-source">Сохранить</button>
         </div>
+        ${renderSourceControls(source)}
       </article>`;
   }).join("");
 }
@@ -222,32 +240,195 @@ function syncCounts(document) {
     confirmed: summary.confirmed ?? document?.confirmed,
     review: summary.needs_review ?? summary.review ?? document?.needs_review,
     unmatched: summary.unmatched ?? document?.unmatched,
+    noSource: summary.no_source ?? document?.no_source,
+    asrFailed: summary.asr_failed ?? document?.asr_failed,
+    noSpeaker: summary.no_speaker ?? document?.no_speaker,
+    noFile: summary.no_file ?? document?.no_file,
   };
   if (Object.values(explicit).some((value) => value !== undefined)) {
     return {
       auto: Number(explicit.auto || 0),
       confirmed: Number(explicit.confirmed || 0),
       review: Number(explicit.review || 0),
-      unmatched: Number(explicit.unmatched || 0),
+      // ``unmatched`` from the server also includes asr_failed, which has its own counter.
+      unmatched: Math.max(0, Number(explicit.unmatched || 0) - Number(explicit.asrFailed || 0)),
+      noSource: Number(explicit.noSource || 0),
+      asrFailed: Number(explicit.asrFailed || 0),
+      noSpeaker: Number(explicit.noSpeaker || 0),
+      noFile: Number(explicit.noFile || 0),
     };
   }
   return syncMatches.reduce((counts, match) => {
     const status = normalizedMatchStatus(match.status);
     if (status === "auto_matched") counts.auto += 1;
+    else if (retimePendingReview(match)) counts.review += 1;
     else if (status === "confirmed") counts.confirmed += 1;
     else if (status === "needs_review") counts.review += 1;
-    else counts.unmatched += 1;
+    else if (match.metadata?.unmatched_reason === "asr_failed") counts.asrFailed += 1;
+    else if (match.metadata?.unmatched_reason === "no_eligible_source") {
+      counts.noSource += 1;
+      if (String(match.speaker || "").trim()) counts.noFile += 1;
+      else counts.noSpeaker += 1;
+    } else counts.unmatched += 1;
     return counts;
-  }, { auto: 0, confirmed: 0, review: 0, unmatched: 0 });
+  }, {
+    auto: 0, confirmed: 0, review: 0, unmatched: 0, noSource: 0, asrFailed: 0, noSpeaker: 0, noFile: 0,
+  });
 }
 
 function updateSyncAsrControls() {
-  if (!ids.sync_whisper_model) return;
   const isCloud = (ids.sync_asr_engine?.value || "local") === "cloud";
+  // Audio verification needs the cloud engine (and its API key); local runs never send it.
+  if (ids.sync_audio_verify) {
+    ids.sync_audio_verify.disabled = !isCloud || appState.syncJobRunning;
+  }
+  if (!ids.sync_whisper_model) return;
   ids.sync_whisper_model.disabled = isCloud;
   ids.sync_whisper_model.title = isCloud
     ? "Small и Medium используются только для локального Whisper"
     : "Выберите локальную модель Whisper";
+}
+
+// Reasons set by the matcher (docs/SYNC_MATCH_VERIFICATION.md) that send a match to review.
+const MATCH_REVIEW_REASON_LABELS = {
+  local_index_fallback: "Найдено только в локальной расшифровке — проверьте",
+  implausible_word_rate: "Слишком много слов за длительность фрагмента",
+  collapsed_word_times: "Таймкоды слов схлопнуты — границы недостоверны",
+  tail_truncated_vs_local: "По локальной расшифровке обрезан конец",
+  head_truncated_vs_local: "По локальной расшифровке обрезано начало",
+  range_disagrees_with_local: "Диапазон расходится с локальной расшифровкой",
+  local_text_mismatch: "На этом месте локальная расшифровка содержит другой текст",
+  timing_unreliable: "Таймкоды ненадёжны — проверьте границы",
+  timing_unrefined: "Таймкоды ещё не уточнены — проверьте границы",
+  timecode_only: "Только таймкод — проверьте границы",
+  audio_mismatch: "По звуку не совпадает",
+  audio_partial: "По звуку — частично",
+  audio_match_wide_range: "Звучит, но диапазон слишком широкий",
+};
+
+// Audio-LLM verification result of a match (backend: metadata.audio_verified).
+// Returns plain text (the caller escapes it) or "" when the match was not checked.
+function audioVerifyText(match) {
+  const audio = match?.metadata?.audio_verified;
+  if (!audio || typeof audio !== "object") return "";
+  const heard = String(audio.heard_text || "").trim();
+  const heardPart = heard ? ` — слышно: «${heard}»` : "";
+  if (audio.verdict === "match") return "проверено по звуку";
+  if (audio.verdict === "no_match") return `по звуку: не совпадает${heardPart}`;
+  if (audio.verdict === "partial") {
+    const coverage = Number(audio.coverage);
+    const share = Number.isFinite(coverage) ? ` (${Math.round(coverage * 100)}%)` : "";
+    return `по звуку: звучит частично${share}${heardPart}`;
+  }
+  return "";
+}
+
+// LIFE inserts are never matched automatically: the editor assigns a source range by
+// hand (PATCH /stage2/sync-matches/<unit id>, same endpoint as a manual СНХ confirm).
+// Unit ids mirror the backend: ``uid`` for a plain block, ``uid::fragment:N`` per ``+`` part.
+export function lifeUnits() {
+  const blocks = appState.normalization?.blocks;
+  if (!Array.isArray(blocks)) return [];
+  const units = [];
+  for (const block of blocks) {
+    const uid = String(block.uid || "");
+    if (String(block.type || "").toLowerCase() !== "life" || !uid) continue;
+    const parts = (Array.isArray(block.sync_fragments) ? block.sync_fragments : [])
+      .filter((part) => part && String(part.text || "").trim());
+    if (parts.length > 1) {
+      parts.forEach((part, index) => units.push({
+        id: `${uid}::fragment:${index + 1}`,
+        text: String(part.text),
+        timecode: String(part.timecode_start || ""),
+        description: String(block.source_description || ""),
+      }));
+    } else {
+      units.push({
+        id: uid,
+        text: String(block.normalized_text || block.original_text || ""),
+        timecode: String(block.timecode_start || ""),
+        description: String(block.source_description || ""),
+      });
+    }
+  }
+  return units;
+}
+
+// A text-less host stand-up (``ВЕДУЩИЙ № N``) is never auto-matched either: the same manual
+// card as LIFE, the unit id is the block ``uid``, the text is the remark.
+export function standupUnits() {
+  const blocks = appState.normalization?.blocks;
+  if (!Array.isArray(blocks)) return [];
+  return blocks
+    .filter((block) => String(block.type || "").toLowerCase() === "host"
+      && String(block.host_standup || "").trim() && String(block.uid || "") && !block.absorbed_by_uid
+      && !block.label_only)
+    .map((block) => ({
+      id: String(block.uid),
+      standup: String(block.host_standup).trim(),
+      text: String(block.source_description || block.notes || ""),
+      timecode: "",
+      description: "",
+    }));
+}
+
+function renderLifeCards() {
+  const units = [...lifeUnits(), ...standupUnits()];
+  if (!units.length) return "";
+  const sources = Array.isArray(appState.syncSources) ? appState.syncSources : [];
+  const cards = units.map((unit) => {
+    const match = syncMatches.find((item) => String(item.segment_id || "") === unit.id);
+    const assigned = Boolean(match) && normalizedMatchStatus(match.status) === "confirmed"
+      && Boolean(match.source_id);
+    const selectedId = assigned ? String(match.source_id) : "";
+    const options = sources.map((source) => {
+      const sourceId = sourceEditableId(source);
+      const name = source.premiere_sequence || source.sequence_name || sourceId;
+      return `<option value="${escaped(sourceId)}"${sourceId === selectedId ? " selected" : ""}>${escaped(name)}</option>`;
+    }).join("");
+    const sourceIn = assigned ? Number(match.source_in_sec) : NaN;
+    const sourceOut = assigned ? Number(match.source_out_sec) : NaN;
+    const stale = !assigned && staleLifeIds.has(unit.id);
+    return `
+      <article class="sync-match-card sync-life-card" data-status="${assigned ? "confirmed" : "unmatched"}"
+        data-life-id="${escaped(unit.id)}" data-match-id="${escaped(unit.id)}">
+        <div class="sync-match-head">
+          <div class="sync-match-title">${unit.standup ? `ВЕДУЩИЙ ${escaped(unit.standup)} · стендап` : "ЛАЙФ"}${unit.timecode ? ` · ${escaped(unit.timecode)}` : ""}${
+            unit.description ? ` · ${escaped(unit.description)}` : ""}</div>
+          <span class="sync-match-status">${assigned ? "материал назначен" : "материал не назначен"}</span>
+        </div>
+        ${stale ? '<div class="sync-match-note" data-life-stale>назначение устарело: текст LIFE изменился</div>' : ""}
+        <p class="sync-match-text">${escaped(unit.text || (unit.standup ? "Без текста" : "Текст сценария отсутствует"))}</p>
+        <div class="sync-review-controls">
+          <label class="sync-match-field">
+            <span>Источник</span>
+            <select data-life-source>${options}</select>
+          </label>
+          <label class="sync-match-field">
+            <span>Source in, сек</span>
+            <input data-sync-in type="number" min="0" step="0.04" value="${
+              Number.isFinite(sourceIn) ? escaped(sourceIn.toFixed(3)) : ""}">
+          </label>
+          <label class="sync-match-field">
+            <span>Source out, сек</span>
+            <input data-sync-out type="number" min="0" step="0.04" value="${
+              Number.isFinite(sourceOut) ? escaped(sourceOut.toFixed(3)) : ""}">
+          </label>
+        </div>
+        <div class="sync-match-actions">
+          <button class="btn btn-sm btn-accent" type="button" data-action="assign-life-material"
+            data-match-id="${escaped(unit.id)}"${sources.length ? "" : " disabled"}>
+            ${unit.standup ? (assigned ? "Изменить дубль" : "Назначить дубль")
+              : (assigned ? "Изменить материал" : "Назначить материал")}
+          </button>${assigned ? `
+          <button class="btn btn-sm" type="button" data-action="unassign-life-material"
+            data-match-id="${escaped(unit.id)}">Снять материал</button>` : ""}
+        </div>
+      </article>`;
+  }).join("");
+  return `<div class="sync-match-text sync-life-title">${units.some((unit) => unit.standup)
+    ? "ЛАЙФ / стендап ведущего: материал назначается вручную"
+    : "ЛАЙФ: материал назначается вручную"}</div>${cards}`;
 }
 
 function renderSyncMatches(document) {
@@ -257,10 +438,25 @@ function renderSyncMatches(document) {
   ids.sync_count_confirmed.textContent = String(counts.confirmed);
   ids.sync_count_review.textContent = String(counts.review);
   ids.sync_count_unmatched.textContent = String(counts.unmatched);
+  ids.sync_count_no_source.textContent = String(counts.noSource);
+  // Detailed not-found reasons are shown only when present.
+  for (const [stat, count, value] of [
+    [ids.sync_stat_asr_failed, ids.sync_count_asr_failed, counts.asrFailed],
+    [ids.sync_stat_no_speaker, ids.sync_count_no_speaker, counts.noSpeaker],
+    [ids.sync_stat_no_file, ids.sync_count_no_file, counts.noFile],
+  ]) {
+    if (count) count.textContent = String(value);
+    if (stat) stat.hidden = !(value > 0);
+  }
 
+  const staleNote = staleConfirmationIds.size
+    ? `<div class="sync-match-note" data-confirmation-stale>ручных подтверждений устарело: ${
+        staleConfirmationIds.size} — текст фрагмента изменился, сопоставьте их заново</div>`
+    : "";
+  const lifeHtml = staleNote + renderLifeCards();
   const reviewItems = syncMatches.filter((match) => {
     const status = normalizedMatchStatus(match.status);
-    return status === "needs_review" || status === "unmatched";
+    return status === "needs_review" || status === "unmatched" || retimePendingReview(match);
   });
   ids.sync_review_count.textContent = `${reviewItems.length} фрагментов`;
 
@@ -269,14 +465,13 @@ function renderSyncMatches(document) {
       '<div class="empty-state compact">Сопоставление появится после обновления backend.</div>';
     return;
   }
-  if (reviewItems.length === 0) {
-    ids.sync_review_list.innerHTML = syncMatches.length > 0
+  const noReviewMessage = reviewItems.length === 0
+    ? (syncMatches.length > 0
       ? '<div class="empty-state compact">Все найденные фрагменты готовы к сборке.</div>'
-      : '<div class="empty-state compact">Результатов сопоставления пока нет.</div>';
-    return;
-  }
+      : '<div class="empty-state compact">Результатов сопоставления пока нет.</div>')
+    : "";
 
-  ids.sync_review_list.innerHTML = reviewItems.map((match) => {
+  const reviewHtml = reviewItems.map((match) => {
     const status = normalizedMatchStatus(match.status);
     const candidate = matchCandidate(match);
     const candidates = candidateChoices(match);
@@ -327,13 +522,50 @@ function renderSyncMatches(document) {
             или укажите у него верные имена спикеров.</div>`;
         })()
       : "";
+    const retimeHint = retimePendingReview(match)
+      ? `<div class="sync-match-llm">Время слов в расшифровке пересчитано, а ваши границы
+          сохранены без изменений. Проверьте аудио и подтвердите границы заново — до этого
+          фрагмент не попадёт в сборку.</div>`
+      : "";
+    const timingHint = Array.isArray(match.metadata?.timing_flags)
+      && match.metadata.timing_flags.includes("timing_unrefined")
+      ? `<div class="sync-match-llm">Текст совпал, но время слов в расшифровке приблизительное
+          (не уточнено локальным Whisper). Проверьте границы по аудио и подтвердите вручную.</div>`
+      : "";
+    const verificationHint = (() => {
+      const flags = Array.isArray(match.metadata?.plausibility_flags) ? match.metadata.plausibility_flags : [];
+      const labels = [match.metadata?.review_reason, ...flags]
+        .map((reason) => MATCH_REVIEW_REASON_LABELS[reason])
+        .filter(Boolean);
+      return [...new Set(labels)]
+        .map((text) => `<div class="sync-match-llm">${escaped(text)}.</div>`)
+        .join("");
+    })();
+    const audioText = audioVerifyText(match);
+    const audioHint = audioText
+      ? `<div class="sync-match-llm" data-audio-verify>${escaped(audioText)}.</div>`
+      : "";
+    const unmatchedReasons = {
+      query_too_short: "Фраза слишком короткая для поиска по записи.",
+      no_eligible_source: "Нет записи: для этого спикера ещё нет источника — реплика будет найдена после загрузки.",
+      asr_failed: "Распознавание записи спикера не удалось — повторите запуск сопоставления.",
+      no_candidate: "В доступной расшифровке подходящая фраза не найдена.",
+      below_review_threshold: "Есть только слабые совпадения; проверьте запись вручную.",
+      timecode_out_of_range: "Таймкод сценария выходит за длительность записи спикера.",
+    };
+    const unmatchedReason = unmatchedReasons[match.metadata?.unmatched_reason] || "";
     const sourceIn = Number(candidate.source_in_sec);
     const sourceOut = Number(candidate.source_out_sec);
     const hasCandidate = Boolean(candidate.source_id)
       && Number.isFinite(sourceIn) && Number.isFinite(sourceOut) && sourceOut > sourceIn;
-    const label = llmReview
+    const retimeReview = retimePendingReview(match);
+    const label = retimeReview
+      ? "границы изменились — проверьте"
+      : llmReview
       ? "LLM · проверить"
-      : (status === "unmatched" ? "не найдено" : "нужно проверить");
+      : (status === "unmatched"
+        ? (match.metadata?.unmatched_reason === "no_eligible_source" ? "нет записи" : "не найдено")
+        : "нужно проверить");
     const action = hasCandidate && matchId
       ? `<button class="btn btn-sm btn-accent" type="button"
            data-action="confirm-sync-match" data-match-id="${escaped(matchId)}">
@@ -371,7 +603,7 @@ function renderSyncMatches(document) {
          </div>
          <audio data-sync-audio controls preload="none"
            src="${escaped(syncAudioUrl(candidate.source_id))}"
-           data-range-in="${escaped(sourceIn)}" data-range-out="${escaped(sourceOut)}"></audio>`
+           data-range-in="${escaped(guidePlaybackSecond(candidate.source_id, sourceIn))}" data-range-out="${escaped(guidePlaybackSecond(candidate.source_id, sourceOut))}"></audio>`
       : "";
     return `
       <article class="sync-match-card" data-status="${escaped(status)}"
@@ -386,19 +618,33 @@ function renderSyncMatches(document) {
           ? escaped(matchedText)
           : "Whisper-фрагмент не найден"}</div>
         ${llmHint}
+        ${retimeHint}
+        ${timingHint}
+        ${verificationHint}
+        ${audioHint}
+        ${unmatchedReason ? `<div class="sync-match-speaker-filter">${escaped(unmatchedReason)}</div>` : ""}
         ${speakerFilterHint}
         <div class="sync-match-meta" data-sync-meta>
           ${escaped(source)} · ${formatSourceSecond(sourceIn)}–${formatSourceSecond(sourceOut)}
           · уверенность ${confidenceText}
         </div>
         ${reviewControls}
+        ${renderTranslatedControls(match)}
         <div class="sync-match-actions">${action}</div>
       </article>`;
   }).join("");
+  const reviewedIds = new Set(reviewItems.map((match) => String(match.segment_id || match.block_uid || "")));
+  const confirmedHtml = syncMatches.filter((match) => normalizedMatchStatus(match.status) === "confirmed"
+    && !retimePendingReview(match) && !reviewedIds.has(String(match.segment_id || match.block_uid || "")))
+    .map((match) => `<article class="translated-sync-confirmed-card">
+      <div class="sync-match-head"><div class="sync-match-title">${escaped(match.speaker || match.segment_id || "СНХ")}</div><span class="sync-match-status">подтверждено</span></div>
+      <p class="sync-match-text">${escaped(match.query_text || match.normalized_text || "")}</p>${renderTranslatedControls(match)}</article>`).join("");
+  ids.sync_review_list.innerHTML = noReviewMessage + reviewHtml + confirmedHtml + lifeHtml;
   updateActionAvailability();
 }
 
 export async function loadSyncWorkspace(quiet) {
+  stopTranslatedPreview();
   const [sourcesResponse, matchesResponse, jobResponse] = await Promise.all([
     optionalRequestJSON(`/stage2/sync-sources?project=${encodeURIComponent(project)}`),
     optionalRequestJSON(`/stage2/sync-matches?project=${encodeURIComponent(project)}`),
@@ -411,6 +657,16 @@ export async function loadSyncWorkspace(quiet) {
   appState.syncSources = syncCollection(sourcesDocument, ["items", "sources"]);
   syncMatches = syncCollection(matchesDocument, ["items", "matches"]);
   syncMatchesRevision = Number(matchesDocument.revision || 0);
+  staleLifeIds = new Set(
+    (Array.isArray(matchesDocument.stale_life_assignments) ? matchesDocument.stale_life_assignments : [])
+      .map(String),
+  );
+  // Confirmations of other types (sync/host) dropped because the text changed.
+  staleConfirmationIds = new Set(
+    (Array.isArray(matchesDocument.stale_confirmations) ? matchesDocument.stale_confirmations : [])
+      .map(String)
+      .filter((id) => !staleLifeIds.has(id)),
+  );
   renderSyncSources();
   renderSyncMatches(matchesDocument);
   if (jobResponse.available && jobResponse.result) {
@@ -486,7 +742,10 @@ function renderSyncJob(value) {
     : 0;
 
   ids.sync_job_status.dataset.state = status;
-  ids.sync_job_status.textContent = status === "completed" ? "готово"
+  const segmentFailures = Array.isArray(job.segment_failures) ? job.segment_failures : [];
+  const sourceWarnings = Array.isArray(job.source_warnings) ? job.source_warnings : [];
+  ids.sync_job_status.textContent = status === "completed"
+    ? (segmentFailures.length || job.complete === false ? "готово с ошибками" : "готово")
     : status === "failed" ? "ошибка"
     : status === "interrupted" ? "прервано"
     : status === "cancelled" ? "прервано"
@@ -494,7 +753,18 @@ function renderSyncJob(value) {
     : status === "queued" ? "в очереди"
     : "в работе";
   ids.sync_job_progress.hidden = false;
-  ids.sync_job_message.textContent = message;
+  const warningSuffix = sourceWarnings.length
+    ? ` · ${sourceWarnings.map((item) => item.warning || item.source_id || "предупреждение").join("; ")}`
+    : "";
+  const audioChecked = Number(job.audio_verified || 0);
+  const audioCost = Number(job.audio_cost_usd || 0);
+  const audioSuffix = audioChecked > 0
+    ? ` · по звуку: проверено ${audioChecked}, подтверждено ${Number(job.audio_promoted || 0)}, отклонено ${
+      Number(job.audio_rejected || 0)}${audioCost > 0 ? ` ($${audioCost.toFixed(4)})` : ""}`
+    : "";
+  ids.sync_job_message.textContent = (segmentFailures.length
+    ? `${message} · ошибок сегментов: ${segmentFailures.length} (${segmentFailures[0].segment_id || "без ID"}: ${segmentFailures[0].error || "ошибка"})`
+    : message) + audioSuffix + warningSuffix;
   ids.sync_job_numbers.textContent = totalSources > 0
     ? `${completedSources}/${totalSources} файлов · ${pct}%`
     : (total > 0 ? `${done}/${total}` : `${pct}%`);
@@ -616,25 +886,34 @@ async function pollSyncJob(statusUrl) {
   }
 }
 
+// Body of POST /stage2/sync-jobs/start. ``audio_verify`` is sent only for the cloud engine:
+// the checkbox is on by default, a local run keeps the backend default (off).
+export function buildSyncStartPayload() {
+  const asrEngine = ids.sync_asr_engine?.value || "local";
+  return {
+    project,
+    timecode_mode: ids.sync_timecode_mode?.value || "relative",
+    // Small/Medium are local Whisper model sizes. Cloud ASR chooses its
+    // own configured provider/model default, so never send a local ID.
+    model: asrEngine === "local" ? (ids.sync_whisper_model?.value || "small") : undefined,
+    asr_engine: asrEngine,
+    source_scope: appState.stage3MediaCount > 0 ? "review_media" : "all",
+    audio_verify: asrEngine === "cloud" && ids.sync_audio_verify
+      ? Boolean(ids.sync_audio_verify.checked)
+      : undefined,
+  };
+}
+
 async function startSyncAlignment() {
   appendLog("Stage 2 sync: запуск распознавания и сопоставления...");
   if (ids.btn_sync_cancel) {
     ids.btn_sync_cancel.disabled = false;
     ids.btn_sync_cancel.textContent = "Остановить после текущего шага";
   }
-  const asrEngine = ids.sync_asr_engine?.value || "local";
   const response = await optionalRequestJSON(
     "/stage2/sync-jobs/start",
     "POST",
-    {
-      project,
-      timecode_mode: ids.sync_timecode_mode?.value || "relative",
-      // Small/Medium are local Whisper model sizes. Cloud ASR chooses its
-      // own configured provider/model default, so never send a local ID.
-      model: asrEngine === "local" ? (ids.sync_whisper_model?.value || "small") : undefined,
-      asr_engine: asrEngine,
-      source_scope: appState.stage3MediaCount > 0 ? "review_media" : "all",
-    },
+    buildSyncStartPayload(),
   );
   if (!response.available) {
     appState.syncFeatureAvailable = false;
@@ -711,8 +990,8 @@ async function confirmSyncMatch(matchId, card) {
     source_in_sec: sourceIn,
     source_out_sec: sourceOut,
   };
-  ["speech_in_sec", "speech_out_sec", "matched_text", "confidence"].forEach((key) => {
-    if (candidate[key] !== undefined) payload[key] = candidate[key];
+  ["speech_in_sec", "speech_out_sec", "matched_text", "confidence", "document_cue_id"].forEach((key) => {
+    if (candidate[key] !== undefined && (key !== "document_cue_id" || candidate[key])) payload[key] = candidate[key];
   });
   const response = await optionalRequestJSON(
     `/stage2/sync-matches/${encodeURIComponent(matchId)}`,
@@ -725,6 +1004,54 @@ async function confirmSyncMatch(matchId, card) {
   }
   toast("Диапазон СНХ подтверждён", "success");
   appendLog(`Stage 2 sync: подтверждён ${matchId}.`);
+  await loadSyncWorkspace(true);
+}
+
+export async function assignLifeMaterial(unitId, card) {
+  const sourceId = String(card?.querySelector("[data-life-source]")?.value || "");
+  const inValue = card?.querySelector("[data-sync-in]")?.value;
+  const outValue = card?.querySelector("[data-sync-out]")?.value;
+  const sourceIn = inValue === "" || inValue == null ? NaN : Number(inValue);
+  const sourceOut = outValue === "" || outValue == null ? NaN : Number(outValue);
+  if (!sourceId || !Number.isFinite(sourceIn) || !Number.isFinite(sourceOut)
+    || sourceIn < 0 || sourceOut <= sourceIn) {
+    throw new Error("Выберите источник и границы Source in/out (out должен быть больше in)");
+  }
+  const response = await optionalRequestJSON(
+    `/stage2/sync-matches/${encodeURIComponent(unitId)}`,
+    "PATCH",
+    {
+      project,
+      expected_revision: syncMatchesRevision,
+      status: "confirmed",
+      source_id: sourceId,
+      source_in_sec: sourceIn,
+      source_out_sec: sourceOut,
+    },
+  );
+  if (!response.available) {
+    appendLog("Назначение ЛАЙФ недоступно в текущей версии backend.", "warn");
+    return;
+  }
+  toast("Материал ЛАЙФ назначен", "success");
+  appendLog(`Stage 2 sync: ЛАЙФ ${unitId} назначен.`);
+  await loadSyncWorkspace(true);
+}
+
+// "Снять материал": not_found without a range drops the assignment; the segment is a
+// life_unassigned stub again.
+export async function unassignLifeMaterial(unitId) {
+  const response = await optionalRequestJSON(
+    `/stage2/sync-matches/${encodeURIComponent(unitId)}`,
+    "PATCH",
+    { project, expected_revision: syncMatchesRevision, status: "not_found" },
+  );
+  if (!response.available) {
+    appendLog("Снятие материала ЛАЙФ недоступно в текущей версии backend.", "warn");
+    return;
+  }
+  toast("Материал ЛАЙФ снят", "success");
+  appendLog(`Stage 2 sync: ЛАЙФ ${unitId} снят.`);
   await loadSyncWorkspace(true);
 }
 
@@ -751,7 +1078,25 @@ if (ids.sync_sources_list) {
     ));
   });
 }
+bindTranslatedSync({
+  sourceList: ids.sync_sources_list,
+  reviewList: ids.sync_review_list,
+  getSources: () => appState.syncSources,
+  onRefresh: () => loadSyncWorkspace(true),
+});
 ids.sync_review_list.addEventListener("click", (event) => {
+  const unassignButton = event.target.closest("[data-action='unassign-life-material']");
+  if (unassignButton) {
+    const unitId = String(unassignButton.dataset.matchId || "");
+    if (unitId) safely(() => unassignLifeMaterial(unitId));
+    return;
+  }
+  const lifeButton = event.target.closest("[data-action='assign-life-material']");
+  if (lifeButton) {
+    const unitId = String(lifeButton.dataset.matchId || "");
+    if (unitId) safely(() => assignLifeMaterial(unitId, lifeButton.closest(".sync-life-card")));
+    return;
+  }
   const button = event.target.closest("[data-action='confirm-sync-match']");
   if (!button) return;
   const matchId = String(button.dataset.matchId || "");
@@ -779,15 +1124,20 @@ ids.sync_review_list.addEventListener("change", (event) => {
       `${sourceName} · ${formatSourceSecond(candidate.source_in_sec)}–${formatSourceSecond(candidate.source_out_sec)}`
       + ` · уверенность ${Number.isFinite(confidence) ? Math.round(confidence * (confidence <= 1 ? 100 : 1)) + "%" : "—"}`;
     const audio = card.querySelector("[data-sync-audio]");
-    audio.src = syncAudioUrl(candidate.source_id);
-    audio.dataset.rangeIn = candidate.source_in_sec;
-    audio.dataset.rangeOut = candidate.source_out_sec;
-    audio.load();
+    if (audio) {
+      audio.src = syncAudioUrl(candidate.source_id);
+      audio.dataset.rangeIn = guidePlaybackSecond(candidate.source_id, candidate.source_in_sec);
+      audio.dataset.rangeOut = guidePlaybackSecond(candidate.source_id, candidate.source_out_sec);
+      audio.load();
+    }
   }
   if (card && event.target.matches("[data-sync-in], [data-sync-out]")) {
+    // A LIFE card has no preview player.
     const audio = card.querySelector("[data-sync-audio]");
-    audio.dataset.rangeIn = card.querySelector("[data-sync-in]").value;
-    audio.dataset.rangeOut = card.querySelector("[data-sync-out]").value;
+    if (audio) {
+      audio.dataset.rangeIn = guidePlaybackSecond(card.dataset.sourceId, card.querySelector("[data-sync-in]").value);
+      audio.dataset.rangeOut = guidePlaybackSecond(card.dataset.sourceId, card.querySelector("[data-sync-out]").value);
+    }
   }
 });
 ids.sync_review_list.addEventListener("play", (event) => {

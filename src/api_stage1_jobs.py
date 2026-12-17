@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+from datetime import datetime
+import os
 from pathlib import Path
 from typing import Any
 
 from api_service_contracts import NormalizationJobServices, TtsJobServices
+from cost_budget import CostBudget
+from job_runtime import trim_terminal_jobs
 from stage4.revision_assets import merge_voiceover_manifest_item
 
 
@@ -36,40 +40,32 @@ def load_persisted_tts_job(services: TtsJobServices, project: str) -> dict | Non
     return restored
 
 
+TTS_TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
+NORMALIZATION_TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled", "interrupted"})
+
+
 def trim_tts_jobs_locked(services: TtsJobServices) -> None:
-    now = services.datetime.now(services.UTC)
-    terminal_ids = [
-        job_id
-        for job_id, job in services._TTS_JOBS.items()
-        if job.get("status") in {"completed", "failed", "cancelled"}
-    ]
-    for job_id in terminal_ids:
-        stamp = services._TTS_JOBS[job_id].get("finished_at") or ""
-        try:
-            expired = (
-                now - services.datetime.fromisoformat(stamp)
-            ).total_seconds() > services._TTS_JOBS_TTL_SECONDS
-        except (TypeError, ValueError):
-            expired = False
-        if expired:
-            services._TTS_JOBS.pop(job_id, None)
-    terminal_ids = [
-        job_id
-        for job_id, job in services._TTS_JOBS.items()
-        if job.get("status") in {"completed", "failed", "cancelled"}
-    ]
-    ordered_ids = sorted(
-        terminal_ids,
-        key=lambda job_id: (
-            services._TTS_JOBS[job_id].get("finished_at")
-            or services._TTS_JOBS[job_id].get("created_at")
-            or "",
-            job_id,
-        ),
+    trim_terminal_jobs(
+        services._TTS_JOBS,
+        terminal_statuses=TTS_TERMINAL_STATUSES,
+        now=services.datetime.now(services.UTC),
+        ttl_seconds=services._TTS_JOBS_TTL_SECONDS,
+        max_jobs=services._TTS_JOBS_MAX,
     )
-    drop_count = max(0, len(services._TTS_JOBS) - services._TTS_JOBS_MAX)
-    for job_id in ordered_ids[:drop_count]:
-        services._TTS_JOBS.pop(job_id, None)
+
+
+def trim_normalization_jobs_locked(services: NormalizationJobServices) -> None:
+    try:
+        now = datetime.fromisoformat(services._utc_now_iso())
+    except (TypeError, ValueError):
+        return
+    trim_terminal_jobs(
+        services._NORMALIZATION_JOBS,
+        terminal_statuses=NORMALIZATION_TERMINAL_STATUSES,
+        now=now,
+        ttl_seconds=services._NORMALIZATION_JOBS_TTL_SECONDS,
+        max_jobs=services._NORMALIZATION_JOBS_MAX,
+    )
 
 
 def reserve_tts_project(services: TtsJobServices, project: str) -> bool:
@@ -192,6 +188,7 @@ def run_tts_job(
     speed: float = 1.0,
     tts_model: str | None = None,
     tts_style: str = "",
+    expected_revision_id: str | None = None,
 ) -> None:
     cancel_event = services._tts_cancel_event(job_id)
     project_paths = services._project_paths(project)
@@ -262,6 +259,7 @@ def run_tts_job(
                     block_uid=block_uid_by_id.get(current_id) or current_id,
                     fingerprint=fingerprint,
                     speaker_dir=speaker_dir,
+                    degraded=bool(progress.get("style_degraded")),
                 )
         existing = services._get_tts_job(job_id) or {}
         services._update_tts_job(
@@ -280,7 +278,18 @@ def run_tts_job(
             increments={"retry_count": 1} if event == "item_retrying" else None,
         )
 
+    budget: CostBudget | None = None
     try:
+        # One budget per job, shared by every (concurrent) TTS attempt.
+        budget = CostBudget.for_llm_tts(os.environ)
+        if expected_revision_id is not None and expected_revision_id != tts_revision_id:
+            # The route resolved speaker_dir for expected_revision_id under the
+            # transition lock; a different revision in the shared prepared file
+            # would mix data of two revisions.
+            raise RuntimeError(
+                f"Prepared scenario revision changed from {expected_revision_id or '<none>'} "
+                f"to {tts_revision_id or '<none>'} before TTS started"
+            )
         services._update_tts_job(
             job_id,
             status="running",
@@ -314,6 +323,7 @@ def run_tts_job(
             ),
             tts_model=tts_model,
             tts_style=tts_style,
+            budget=budget,
         )
         services._save_voiceover_revision_assets(project, result)
         total = int(result.get("items_total") or 0)
@@ -339,6 +349,8 @@ def run_tts_job(
             resolved_voice=str(result.get("voice", "")),
             gender=str(result.get("gender", "")),
             dry_run=bool(result.get("dry_run", False)),
+            style_degraded_ids=list(result.get("style_degraded_ids") or []),
+            cost_budget=budget.snapshot(),
             result=result,
         )
     except services.TtsCancelledError:
@@ -364,6 +376,7 @@ def run_tts_job(
             error=str(exc),
             last_error=str(exc),
             finished_at=services._utc_now_iso(),
+            **({"cost_budget": budget.snapshot()} if budget is not None else {}),
         )
     finally:
         if acquired:
@@ -411,20 +424,7 @@ def create_normalization_job(
     }
     with services._NORMALIZATION_JOBS_LOCK:
         services._NORMALIZATION_JOBS[job["id"]] = job
-        terminal = sorted(
-            (
-                (job_id, item)
-                for job_id, item in services._NORMALIZATION_JOBS.items()
-                if item.get("status") in {"completed", "failed", "cancelled"}
-            ),
-            key=lambda pair: pair[1].get("finished_at") or pair[1].get("created_at") or "",
-        )
-        drop_count = max(
-            0,
-            len(services._NORMALIZATION_JOBS) - services._NORMALIZATION_JOBS_MAX,
-        )
-        for old_id, _old_job in terminal[:drop_count]:
-            services._NORMALIZATION_JOBS.pop(old_id, None)
+        services._trim_normalization_jobs_locked()
         snapshot = dict(job)
     services._persist_normalization_job(snapshot)
     return snapshot
@@ -506,7 +506,9 @@ def run_normalization_job(
         message="Normalizing scenario",
         started_at=services._utc_now_iso(),
     )
+    budget: CostBudget | None = None
     try:
+        budget = CostBudget.for_llm_tts(os.environ)
         result = services.generate_normalization(
             input_path,
             output_path,
@@ -520,12 +522,14 @@ def run_normalization_job(
                 operation="normalize",
                 job_id=job_id,
             ),
+            budget=budget,
         )
         services._update_normalization_job(
             job_id,
             status="completed",
             message="Completed",
             finished_at=services._utc_now_iso(),
+            cost_budget=budget.snapshot(),
             result=result,
         )
     except Exception as exc:
@@ -540,6 +544,7 @@ def run_normalization_job(
             message="Failed",
             error=str(exc),
             finished_at=services._utc_now_iso(),
+            **({"cost_budget": budget.snapshot()} if budget is not None else {}),
         )
     finally:
         services._release_normalization_project(project)

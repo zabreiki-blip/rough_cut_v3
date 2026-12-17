@@ -5,6 +5,8 @@ import logging
 import re
 from typing import Any, Callable
 
+from cost_budget import CostBudget
+from openrouter_limits import raise_if_truncated, resolve_max_tokens
 from openrouter_usage import report_json_usage
 
 try:
@@ -106,6 +108,7 @@ def analyze_with_openrouter(
     settings: Settings,
     scenario_text: str,
     usage_callback: Callable[[dict[str, Any]], None] | None = None,
+    budget: CostBudget | None = None,
 ) -> list[NarrationBlock]:
     if requests is None:
         raise RuntimeError("requests is not installed. Install dependencies from requirements.txt.")
@@ -127,6 +130,11 @@ def analyze_with_openrouter(
 {scenario_text}
 """.strip()
 
+    # The answer repeats every paragraph twice (text_original + text_for_tts)
+    # inside JSON, so the expected size is about twice the input.
+    max_tokens = resolve_max_tokens(
+        settings, expected_output_chars=2 * len(scenario_text), floor=2048
+    )
     payload = {
         "model": settings.openrouter_model,
         "messages": [
@@ -135,19 +143,37 @@ def analyze_with_openrouter(
         ],
         "temperature": 0.2,
         "response_format": {"type": "json_object"},
+        "max_tokens": max_tokens,
+        # Without this flag OpenRouter omits ``usage.cost`` from the answer.
+        "usage": {"include": True},
     }
     headers = {
         "Authorization": f"Bearer {settings.openrouter_api_key}",
         "Content-Type": "application/json",
     }
 
+    reservation_ids: list[str] = []
+
     def _do_request():
-        resp = requests.post(
-            f"{settings.openrouter_base_url}/chat/completions",
-            headers=headers,
-            json=payload,
-            timeout=120,
-        )
+        # Every HTTP attempt, retries included, is reserved before dispatch.
+        # CostBudgetExceeded is not retryable and propagates to the caller.
+        reservation_id: str | None = None
+        if budget is not None:
+            reservation_id = budget.reserve_llm_attempt(payload["messages"], max_tokens)
+            reservation_ids.append(reservation_id)
+        try:
+            resp = requests.post(
+                f"{settings.openrouter_base_url}/chat/completions",
+                headers=headers,
+                json=payload,
+                timeout=120,
+            )
+        except Exception as exc:
+            if budget is not None:
+                budget.release_if_unsent(reservation_id, exc)
+            raise
+        if budget is not None:
+            budget.release_if_rejected(reservation_id, resp)
         resp.raise_for_status()
         return resp
 
@@ -176,7 +202,13 @@ def analyze_with_openrouter(
         response = _do_request()
 
     data = response.json()
+    if budget is not None and reservation_ids:
+        # Only the answered attempt is settled; rejected/unsent attempts were
+        # released, ambiguous ones (e.g. read timeout) stay reserved.
+        budget.settle_response(reservation_ids[-1], data)
     report_json_usage(usage_callback, data, model=settings.openrouter_model)
+    # After the retry wrapper on purpose: a cut-off answer must not be re-bought.
+    raise_if_truncated(data, model=settings.openrouter_model, max_tokens=max_tokens)
     content = data["choices"][0]["message"]["content"]
     parsed = _extract_json(content if isinstance(content, str) else json.dumps(content))
     items = parsed.get("items", [])

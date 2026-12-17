@@ -4,11 +4,15 @@ import base64
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+
+import pytest
 
 import api
 import macos_connector
@@ -227,6 +231,27 @@ class MacosConnectorAuthenticationTest(unittest.TestCase):
         self.assertEqual(response.get_json()["error"], "macOS synthesis failed")
         self.assertNotIn(secret, response.get_data(as_text=True))
 
+    def test_unexpected_synthesis_failure_also_returns_safe_json(self) -> None:
+        secret = "connector-internal-secret-456"
+        with (
+            patch.dict(os.environ, {"MACOS_CONNECTOR_TOKEN": "correct-token"}),
+            patch.object(macos_connector, "shutil_which", return_value="/usr/bin/tool"),
+            patch.object(
+                macos_connector,
+                "_run_say_and_convert",
+                side_effect=OSError(f"host failure: {secret}"),
+            ),
+        ):
+            response = self.client.post(
+                "/synthesize",
+                json={"text": "Тест"},
+                headers={"Authorization": "Bearer correct-token"},
+            )
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.get_json()["error"], "macOS synthesis failed")
+        self.assertNotIn(secret, response.get_data(as_text=True))
+
     def test_voice_inventory_is_cached_between_blocks(self) -> None:
         result = subprocess.CompletedProcess(
             ["say", "-v", "?"],
@@ -354,3 +379,156 @@ class ContainerSecurityConfigurationTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _lock_versions(filename: str, name: str) -> set[str]:
+    """Versions of ``name`` pinned in a uv-generated hashed lock (marker variants included)."""
+    wanted = name.lower().replace("_", "-")
+    versions = set()
+    for line in (ROOT_DIR / filename).read_text().splitlines():
+        match = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;\\]+)", line)
+        if match and re.sub(r"[-_.]+", "-", match.group(1).lower()) == wanted:
+            versions.add(match.group(2))
+    return versions
+
+
+def _runtime_pin(name: str) -> str:
+    direct = [
+        line.split("==", 1)[1].strip()
+        for line in (ROOT_DIR / "requirements.txt").read_text().splitlines()
+        if line.lower().startswith(f"{name}==")
+    ]
+    assert len(direct) == 1, f"expected one {name} pin in requirements.txt"
+    # The runtime lock must resolve the direct pin to exactly the same version.
+    assert _lock_versions("requirements-lock.txt", name) == {direct[0]}
+    return direct[0]
+
+
+def test_runtime_requests_pin_is_patched() -> None:
+    from packaging.version import Version
+
+    # CVE-2026-25645 / PYSEC-2026-2275 fixed in 2.33.0.
+    assert Version(_runtime_pin("requests")) >= Version("2.33.0")
+
+
+def test_runtime_flask_pin_is_patched() -> None:
+    from packaging.version import Version
+
+    # CVE-2026-27205 / PYSEC-2026-2151 / GHSA-68rp-wp8r-4726 fixed in 3.1.3.
+    assert Version(_runtime_pin("flask")) >= Version("3.1.3")
+
+
+def test_runtime_gunicorn_pin_is_patched() -> None:
+    from packaging.version import Version
+
+    assert Version(_runtime_pin("gunicorn")) >= Version("23.0.0")
+
+
+def test_runtime_ci_checks_production_asr_dependencies() -> None:
+    workflow = (ROOT_DIR / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    match = re.search(r"^  runtime-smoke:\n(?P<job>.*?)(?=^  \S|\Z)", workflow, re.M | re.S)
+    assert match is not None, "production dependencies need a separate runtime-smoke job"
+    job = match.group("job")
+    assert "runs-on: ubuntu-24.04" in job
+    assert 'python-version: "3.11"' in job
+    assert "cache: pip" in job
+    assert "requirements-lock.txt" in job
+    assert "python -m pip install --require-hashes -r requirements-lock.txt" in job
+    assert "python tests/runtime_import_smoke.py" in job
+    assert "SYNC_WHISPER_BACKEND: faster-whisper" in job
+    assert "docker build ." in job
+    assert (ROOT_DIR / "tests/runtime_import_smoke.py").is_file()
+
+
+def test_ci_cancels_superseded_runs_and_pins_node_for_npm() -> None:
+    workflow = (ROOT_DIR / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert re.search(
+        r"^concurrency:\n  group: \$\{\{ github\.workflow \}\}-\$\{\{ github\.ref \}\}\n"
+        r"  cancel-in-progress: true$",
+        workflow,
+        re.M,
+    )
+    match = re.search(r"^  verify:\n(?P<job>.*?)(?=^  \S|\Z)", workflow, re.M | re.S)
+    assert match is not None
+    job = match.group("job")
+    node_setup = re.search(
+        r"uses: actions/setup-node@v4\n\s+with:\n\s+node-version: \"(\d+)\"\n\s+cache: npm", job
+    )
+    assert node_setup is not None, "verify must pin a Node major version with npm cache"
+    assert job.index("actions/setup-node@v4") < job.index("npm ci")
+
+
+def test_ci_audits_runtime_dependencies_for_vulnerabilities() -> None:
+    workflow = (ROOT_DIR / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert re.search(r"pip install pip-audit==\d+\.\d+\.\d+", workflow)
+    match = re.search(r"^  dependency-audit:\n(?P<job>.*?)(?=^  \S|\Z)", workflow, re.M | re.S)
+    assert match is not None
+    job = match.group("job")
+    # Runtime lock (what Docker ships) and dev lock (what CI verify runs) are both audited.
+    assert "pip-audit --require-hashes --disable-pip -r requirements-lock.txt" in job
+    assert "pip-audit --require-hashes --disable-pip -r requirements-dev-lock.txt" in job
+    assert "continue-on-error" not in job
+
+
+def test_dependabot_covers_python_actions_and_npm_weekly() -> None:
+    config = (ROOT_DIR / ".github/dependabot.yml").read_text(encoding="utf-8")
+    assert re.search(r"^version: 2$", config, re.M)
+    blocks = re.split(r"^  - ", config, flags=re.M)[1:]
+    updates = {
+        match.group(1): block
+        for block in blocks
+        if (match := re.search(r'package-ecosystem: "?([\w-]+)"?', block))
+    }
+    assert {"pip", "github-actions", "npm"} <= set(updates)
+    for block in updates.values():
+        assert re.search(r'directory: "/"', block)
+        assert re.search(r"interval: weekly", block)
+    assert "open-pull-requests-limit: 5" in updates["pip"]
+    assert "groups:" in updates["pip"] and "minor" in updates["pip"] and "patch" in updates["pip"]
+
+
+@pytest.mark.parametrize("resolved_backend", ["faster-whisper", "openai-whisper"])
+def test_runtime_smoke_requires_application_faster_whisper_backend(resolved_backend: str) -> None:
+    # The verify job intentionally has no ASR dependency. Only replace the external
+    # import and resolver result; execute the smoke's real acceptance check.
+    with (
+        patch.dict(sys.modules, {"faster_whisper": SimpleNamespace()}),
+        patch("stage2.whisper_runner.resolve_backend", return_value=resolved_backend),
+    ):
+        if resolved_backend == "faster-whisper":
+            runpy.run_path(str(ROOT_DIR / "tests/runtime_import_smoke.py"), run_name="__main__")
+        else:
+            with pytest.raises(AssertionError, match="faster-whisper"):
+                runpy.run_path(str(ROOT_DIR / "tests/runtime_import_smoke.py"), run_name="__main__")
+
+
+def test_final_review_operator_docs_cover_recovery_and_cost_contracts() -> None:
+    readme = (ROOT_DIR / "docs" / "CONFIGURATION.md").read_text(encoding="utf-8")
+    guide = (ROOT_DIR / "docs/STAGE1_GUIDE.md").read_text(encoding="utf-8")
+    for document in (readme, guide):
+        for contract in (
+            "/stage2/final-review/estimate",
+            "/stage2/final-review/latest?project=",
+            "/stage2/final-review/jobs/<job_id>/cancel",
+            "FINAL_REVIEW_TIMEOUT_SECONDS",
+            "7200",
+            "ROUGH_CUT_MAX_USD_PER_JOB",
+            "ROUGH_CUT_CLOUD_ASR_USD_PER_MINUTE_ESTIMATE",
+            "confirmed_estimate_usd",
+            "reserved_cost_usd",
+            "cost_pending",
+        ):
+            assert contract in document, f"operator documentation missing {contract}"
+    checklist = (ROOT_DIR / "docs/E2E_PILOT_CHECKLIST.md").read_text(encoding="utf-8")
+    for contract in (
+        "confirmed_estimate_usd",
+        "3, 6, 12, 24, 30",
+        "Retry",
+        "Cancel",
+        "sequenceId",
+        "request_id",
+        "interrupted",
+        "cost_pending",
+    ):
+        assert contract in checklist, f"E2E final review coverage missing {contract}"
+    assert "тихий отказ" not in checklist

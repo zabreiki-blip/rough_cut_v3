@@ -6,7 +6,11 @@ import {
   toast, appendLog, escaped, blockTypeLabels, postJSON, getJSON,
   confirmDialog, openTab, safely,
 } from "./core.js";
+import { discoverProjectInbox } from "./inbox.js";
 import { saveNormalization } from "./normalization.js";
+
+// Import runs LLM normalization synchronously on the server and may take minutes.
+export const REVISION_IMPORT_TIMEOUT_MS = 20 * 60 * 1000;
 
 const versionStatusLabels = {
   unchanged: "без изменений", moved: "переставлен", edited: "изменён",
@@ -126,18 +130,21 @@ function revisionDateShort(revision) {
   return revisionDate(revision).split(",")[0];
 }
 
-async function loadProjectInbox(quiet) {
+let revisionSelectionMissing = false;
+
+export async function loadProjectInbox(quiet) {
   if (!ids.inbox_scenario_select) return;
   try {
-    const result = await getJSON(`/stage4/inbox?project=${encodeURIComponent(project)}`);
+    const result = await discoverProjectInbox();
     const knownHashes = new Set(
       revisionsState.revisions.map((item) => String(item.source_sha256 || ""))
     );
     const scenarios = (Array.isArray(result.scenario_files) ? result.scenario_files : [])
       .filter((item) => !knownHashes.has(String(item.fingerprint || "").replace(/^sha256:/, "")));
     const previous = ids.inbox_scenario_select.value;
+    if (previous && !scenarios.some(item => item.relative_path === previous)) revisionSelectionMissing = true;
     ids.inbox_scenario_select.innerHTML = scenarios.length
-      ? scenarios.map((item) => (
+      ? (revisionSelectionMissing ? '<option value="">Выбранный файл исчез. Выберите сценарий заново</option>' : '') + scenarios.map((item) => (
         `<option value="${escaped(item.relative_path)}">${escaped(item.name)}</option>`
       )).join("")
       : '<option value="">Положите файл в ЗАГРУЗИТЬ/Сценарии</option>';
@@ -410,23 +417,45 @@ if (ids.revision_search) {
 if (ids.btn_revision_prev) ids.btn_revision_prev.addEventListener("click", () => navigateRevisionCards(-1));
 if (ids.btn_revision_next) ids.btn_revision_next.addEventListener("click", () => navigateRevisionCards(1));
 
-async function importRevision() {
-  const inputPath = ids.inbox_scenario_select?.value || "";
-  if (!inputPath) throw new Error("Положите новый сценарий в папку ЗАГРУЗИТЬ/Сценарии");
+export async function importRevision() {
   if (!appState.normalization || !Array.isArray(appState.normalization.blocks)) {
-    throw new Error("Сначала создайте и проверьте исходную нормализацию сценария");
+    throw new Error(
+      "Сначала нормализуйте и подтвердите исходный сценарий на вкладке «Нормализация». "
+      + "«Загрузить новую редакцию» — для следующих версий."
+    );
   }
   if (revisionsState.integrity?.blocking) {
     throw new Error(revisionsState.integrity.message || "Сначала восстановите состояние редакций");
   }
+  if (!ids.inbox_scenario_select?.value) await loadProjectInbox(false);
+  const inputPath = ids.inbox_scenario_select?.value || "";
+  if (!inputPath) {
+    throw new Error(
+      "В папке ЗАГРУЗИТЬ/Сценарии нет новых файлов сценария (уже загруженные редакции скрыты)"
+    );
+  }
   ids.btn_import_revision.textContent = "Сравнение…";
   try {
-    const result = await postJSON("/stage4/revisions/import", {
-      project,
-      input_path: inputPath,
-      use_llm: Boolean(ids.normalization_use_llm?.checked),
-      hint: ids.normalization_hint?.value?.trim() || "",
-    });
+    let result;
+    try {
+      result = await postJSON("/stage4/revisions/import", {
+        project,
+        input_path: inputPath,
+        use_llm: Boolean(ids.normalization_use_llm?.checked),
+        hint: ids.normalization_hint?.value?.trim() || "",
+      }, REVISION_IMPORT_TIMEOUT_MS);
+    } catch (err) {
+      if (err && err.status === 408) {
+        // The server may still have created the revision: refresh the list.
+        try { await loadRevisionsScreen(true); } catch (_) { /* best-effort */ }
+        const timeout = new Error(
+          "Сервер не ответил вовремя; импорт мог завершиться — проверьте список редакций"
+        );
+        timeout.status = 408;
+        throw timeout;
+      }
+      throw err;
+    }
     await loadRevisionsScreen(true);
     openTab("versions");
     toast(`Создана ${revisionTitle(result.revision || {}) || "новая версия"}`, "success");
@@ -1039,6 +1068,25 @@ if (ids.dashboard_canvas) {
     }
   });
 }
+
+// Re-read the inbox when the user returns to the window (e.g. after dropping a
+// file into ЗАГРУЗИТЬ/Сценарии), only while the "Редакции" tab is active.
+// `focus` and `visibilitychange` often fire together, hence the debounce.
+const INBOX_REFRESH_DEBOUNCE_MS = 2000;
+let lastInboxRefreshAt = 0;
+export function refreshInboxOnReturn() {
+  if (document.visibilityState === "hidden") return;
+  const activeTab = document.querySelector(".workspace-tab.active");
+  if (activeTab?.dataset?.tab !== "versions") return;
+  const now = Date.now();
+  if (now - lastInboxRefreshAt < INBOX_REFRESH_DEBOUNCE_MS) return;
+  lastInboxRefreshAt = now;
+  return loadProjectInbox(true);
+}
+window.addEventListener("focus", () => { refreshInboxOnReturn(); });
+document.addEventListener("visibilitychange", () => { refreshInboxOnReturn(); });
+
+ids.inbox_scenario_select?.addEventListener("change", () => { revisionSelectionMissing = false; });
 
 if (ids.btn_import_revision) ids.btn_import_revision.addEventListener("click", () => safely(importRevision));
 if (ids.revision_list) ids.revision_list.addEventListener("click", (event) => {

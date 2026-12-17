@@ -382,6 +382,7 @@ class WhisperRunnerTest(unittest.TestCase):
             "backend": "cloud-audio",
             "duration_sec": 4.0,
             "cost_usd": 0.0123,
+            "coverage": {"holes_detected": 2, "holes_repaired": 1, "unrecovered_sec": 30.0},
         }
         with TemporaryDirectory() as directory:
             audio_path = Path(directory) / "audio.wav"
@@ -415,6 +416,55 @@ class WhisperRunnerTest(unittest.TestCase):
         self.assertEqual(meta["cost_usd"], 0.0123)
         self.assertEqual(meta["timestamp_precision"], "interpolated")
         self.assertNotIn("segments", meta)
+        self.assertEqual(meta["coverage"]["holes_repaired"], 1)
+
+    def test_transcribe_cloud_keeps_exact_word_times_of_local_repair_segments(self) -> None:
+        cloud_result = {
+            "segments": [
+                {
+                    "text": "раз два",
+                    "start": 0.0,
+                    "end": 2.0,
+                    "speaker": "ГОЛОС 1",
+                    "has_explicit_end": True,
+                },
+                {
+                    "text": "точные слова здесь",
+                    "start": 10.0,
+                    "end": 13.0,
+                    "speaker": None,
+                    "has_explicit_end": True,
+                    "timestamp_source": "local-whisper",
+                    "words": [
+                        {"word": "точные", "start": 10.2, "end": 10.6},
+                        {"word": "слова", "start": 11.5, "end": 11.9},
+                        {"word": "здесь", "start": 12.4, "end": 12.8},
+                    ],
+                },
+            ],
+            "speakers": ["ГОЛОС 1"],
+            "language": "ru",
+            "model": "google/gemini-3.7-flash",
+            "backend": "cloud-audio",
+            "duration_sec": 13.0,
+            "cost_usd": 0.01,
+            "coverage": {"local_repaired_ranges": [[10.0, 13.0]]},
+        }
+        with TemporaryDirectory() as directory:
+            audio_path = Path(directory) / "audio.wav"
+            audio_path.touch()
+            with patch("stage2.whisper_runner.transcribe_cloud", return_value=cloud_result):
+                result = transcribe_audio(audio_path, backend="cloud-audio", model="m")
+
+        local = [w for w in result["words"] if w["start"] >= 10.0]
+        self.assertEqual(
+            [(w["word"], w["start"], w["end"]) for w in local],
+            [("точные", 10.2, 10.6), ("слова", 11.5, 11.9), ("здесь", 12.4, 12.8)],
+        )
+        meta = result["backend_metadata"]
+        # Глобальная точность остаётся "interpolated": облачные реплики интерполируются.
+        self.assertEqual(meta["timestamp_precision"], "interpolated")
+        self.assertEqual(meta["coverage"]["local_repaired_ranges"], [[10.0, 13.0]])
 
     def test_transcribe_cloud_missing_api_key_raises_clear_error(self) -> None:
         with (
@@ -472,3 +522,88 @@ class WhisperRunnerTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_cloud_options_reach_provider_and_preserve_budget_metadata(tmp_path) -> None:
+    from decimal import Decimal
+
+    audio_path = tmp_path / "audio.wav"
+    audio_path.touch()
+    snapshots = []
+    seen = {}
+
+    def cloud(_path, *, budget_callback, **options):
+        seen.update(options)
+        budget_callback(
+            {"limit_usd": 1.0, "spent_usd": 0.04, "reserved_usd": 0.06, "total_usd": 0.1}
+        )
+        return {
+            "segments": [{"text": "раз два", "start": 0.0, "end": 2.0}],
+            "cost_usd": 0.04,
+            "reserved_cost_usd": 0.06,
+            "cost_limit_usd": 1.0,
+        }
+
+    with patch("stage2.whisper_runner.transcribe_cloud", side_effect=cloud):
+        result = transcribe_audio(
+            audio_path,
+            backend="cloud-audio",
+            model="test-model",
+            cloud_options={
+                "max_cost_usd": Decimal("1"),
+                "initial_cost_usd": "0.03",
+                "usd_per_minute_estimate": "0.06",
+                "timeout_sec": 0.5,
+            },
+            budget_callback=snapshots.append,
+        )
+
+    assert seen["max_cost_usd"] == Decimal("1")
+    assert seen["initial_cost_usd"] == "0.03"
+    assert seen["timeout_sec"] == 0.5
+    assert snapshots[-1]["reserved_usd"] == 0.06
+    for key, value in (("cost_usd", 0.04), ("reserved_cost_usd", 0.06), ("cost_limit_usd", 1.0)):
+        assert result["backend_metadata"][key] == value
+        assert result[key] == value
+
+
+def test_cloud_options_are_ignored_by_local_backend(tmp_path) -> None:
+    audio_path = tmp_path / "audio.wav"
+    audio_path.touch()
+
+    # Deliberately unsupported cloud options cannot affect a local backend.
+    def local(path, model, language, progress_callback):
+        return [{"word": "готово", "start": 0.0, "end": 1.0}], {}
+
+    with (
+        patch("stage2.whisper_runner.resolve_backend", return_value="faster-whisper"),
+        patch("stage2.whisper_runner._transcribe_faster", side_effect=local),
+    ):
+        result = transcribe_audio(
+            audio_path,
+            backend="faster-whisper",
+            model="test-model",
+            cloud_options={"unsupported_option": "unused"},
+            budget_callback=lambda _: (_ for _ in ()).throw(AssertionError("cloud callback")),
+        )
+
+    assert result["words"][0]["word"] == "готово"
+    assert "reserved_cost_usd" not in result
+
+
+def test_cloud_options_asr_error_retains_budget_fields(tmp_path) -> None:
+    import pytest
+
+    audio_path = tmp_path / "audio.wav"
+    audio_path.touch()
+    error = CloudAudioAsrError("invalid transcript", cost_usd=0.04)
+    error.reserved_cost_usd = 0.06
+    error.cost_limit_usd = 1.0
+
+    with patch("stage2.whisper_runner.transcribe_cloud", side_effect=error):
+        with pytest.raises(WhisperTranscriptionError) as caught:
+            transcribe_audio(audio_path, backend="cloud-audio", cloud_options={})
+
+    assert caught.value.cost_usd == 0.04
+    assert caught.value.reserved_cost_usd == 0.06
+    assert caught.value.cost_limit_usd == 1.0

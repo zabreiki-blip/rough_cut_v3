@@ -55,31 +55,88 @@ import asyncio
 import base64
 import contextlib
 import difflib
+import hashlib
+import json
 import logging
 import math
 import os
 import random
 import re
 import subprocess
+import tempfile
+import threading
+import time
 from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable
 
 import httpx
 
+from cost_budget import CostBudget, CostBudgetExceeded, CostGuardConfig
+from openrouter_limits import finish_reason
+
+from . import local_hole_repair
 from .asr_contract import AsrProgress, AsrRunResult, AsrSegment
 from .text_normalization import fold_russian_text
 
 logger = logging.getLogger(__name__)
 
+
+def _publish_budget(
+    budget: CostBudget, callback: Callable[[dict[str, float]], None] | None
+) -> None:
+    if callback is not None:
+        try:
+            snapshot = budget.snapshot()
+            snapshot["cost_pending"] = budget.has_pending_reservations
+            callback(snapshot)
+        except Exception:
+            logger.debug("Cloud ASR budget callback failed", exc_info=True)
+
+
+def _attach_budget(error: BaseException, budget: CostBudget) -> None:
+    snapshot = budget.snapshot()
+    error.cost_usd = snapshot["spent_usd"]  # type: ignore[attr-defined]
+    error.reserved_cost_usd = snapshot["reserved_usd"]  # type: ignore[attr-defined]
+    error.cost_limit_usd = snapshot["limit_usd"]  # type: ignore[attr-defined]
+    error.cost_pending = budget.has_pending_reservations  # type: ignore[attr-defined]
+
+
 DEFAULT_MODEL = "google/gemini-3.7-flash"
-DEFAULT_CHUNK_MINUTES = 20.0
+# Части по 5 минут: на 20-минутных частях модель молча теряла 30–45% речи
+# (замолкала до конца части или пропускала минуты в середине), причём
+# finish_reason не был "length". Переопределяется SYNC_CLOUD_ASR_CHUNK_MINUTES.
+DEFAULT_CHUNK_MINUTES = 5.0
 # Перекрытие по умолчанию (см. также SYNC_CLOUD_ASR_OVERLAP_SEC ниже) —
 # значение, использующееся, если явный overlap_sec не передан и переменная
 # окружения не задана.
-DEFAULT_OVERLAP_SEC = 60.0
+DEFAULT_OVERLAP_SEC = 20.0
+# Обнаружение «дыр» в покрытии части (см. find_coverage_holes): интервал не
+# короче HOLE_MIN_SEC с плотностью речи ниже HOLE_MAX_WPM слов в минуту, если
+# у реплики нет собственного конца от модели. Переопределяется
+# SYNC_CLOUD_ASR_HOLE_MIN_SEC / SYNC_CLOUD_ASR_HOLE_MAX_WPM.
+DEFAULT_HOLE_MIN_SEC = 30.0
+DEFAULT_HOLE_MAX_WPM = 40.0
+# Сколько раз повторно распознавать одну дыру (SYNC_CLOUD_ASR_HOLE_RETRIES).
+DEFAULT_HOLE_RETRIES = 1
+# Сколько раз повторно спросить модель, если ответ части не разобрался (пустой,
+# None, не тот формат). Каждый повтор платный, поэтому предел небольшой.
+DEFAULT_PARSE_RETRIES = 1
+# Верхняя граница SYNC_CLOUD_ASR_PARSE_RETRIES: каждый повтор - платный запрос.
+MAX_PARSE_RETRIES = 3
+# Поле вокруг дыры при повторной нарезке аудио, секунды.
+_HOLE_PAD_SEC = 3.0
+# Длинная дыра повторяется кусками не длиннее этого (SYNC_CLOUD_ASR_HOLE_SPLIT_SEC):
+# на повторе длинного куска модель снова «замолкает» так же, как на части.
+DEFAULT_HOLE_SPLIT_SEC = 120.0
 DEFAULT_TIMEOUT_SEC = 900.0
 DEFAULT_MAX_RETRIES = 3
+# Верхняя граница выходных токенов одного запроса к ASR-модели (стоимость
+# запроса с неограниченным ответом/размышлениями не ограничена). Транскрипт
+# 20-минутного фрагмента с таймкодами занимает порядка 10-15 тысяч токенов.
+# Переопределяется SYNC_CLOUD_ASR_MAX_TOKENS.
+DEFAULT_MAX_OUTPUT_TOKENS = 32_768
 # Some audio-capable models occasionally return a consistently stretched
 # timestamp scale (for example, 493 s of segments for a 405 s source). A
 # tiny overrun is normal rounding noise; anything larger is repaired below.
@@ -371,6 +428,92 @@ def parse_transcript(text: str, *, offset_sec: float = 0.0) -> list[AsrSegment]:
     return segments
 
 
+_JSON_TIME_RE = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?$")
+_JSON_SPLIT_KEYS = ("splits", "segments", "utterances")
+
+
+def _format_json_time(value: Any) -> str | None:
+    """Время из JSON-ответа -> `ММ:СС.д`; `None`, если не распознать."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        seconds = float(value)
+    elif isinstance(value, str) and _JSON_TIME_RE.match(value.strip()):
+        return value.strip()
+    elif isinstance(value, str):
+        try:
+            seconds = float(value.strip().replace(",", "."))
+        except ValueError:
+            return None
+    else:
+        return None
+    if not math.isfinite(seconds) or seconds < 0:
+        return None
+    minutes, rest = divmod(seconds, 60.0)
+    return f"{int(minutes):02d}:{rest:04.1f}"
+
+
+def _load_json_payload(text: str) -> Any:
+    """Достаёт JSON-значение из ответа (с markdown-обёрткой или хвостом)."""
+    body = "\n".join(
+        line for line in text.strip().splitlines() if not _FENCE_RE.match(line.strip())
+    ).strip()
+    if not body or body[0] not in "{[":
+        return None
+    try:
+        value, _end = json.JSONDecoder().raw_decode(body)
+    except ValueError:
+        return None
+    return value
+
+
+def adapt_json_splits(text: str) -> str | None:
+    """Явный адаптер JSON-ответа `{"splits": [{start, end, speaker, text}]}`.
+
+    Модель иногда отвечает JSON вместо построчного формата
+    `[ММ:СС — ММ:СС] ГОЛОС N: текст`. Возвращает текст в построчном формате
+    (его дальше разбирает обычный парсер) или `None`, если ответ - не такой
+    JSON либо в нём нет ни одной пригодной реплики.
+    """
+    payload = _load_json_payload(text)
+    items: Any = payload
+    if isinstance(payload, dict):
+        items = next(
+            (payload[key] for key in _JSON_SPLIT_KEYS if isinstance(payload.get(key), list)),
+            None,
+        )
+    if not isinstance(items, list):
+        return None
+    lines: list[str] = []
+    skipped = 0
+    for item in items:
+        if not isinstance(item, dict):
+            skipped += 1
+            continue
+        start = _format_json_time(item.get("start"))
+        content = " ".join(str(item.get("text") or "").split())
+        if start is None or not content:
+            skipped += 1
+            continue
+        end = _format_json_time(item.get("end"))
+        speaker = item.get("speaker")
+        if isinstance(speaker, (int, float)) and not isinstance(speaker, bool):
+            speaker = f"ГОЛОС {int(speaker)}"
+        label = " ".join(str(speaker or "").split()) or "ГОЛОС 1"
+        span = f"{start} — {end}" if end is not None else start
+        lines.append(f"[{span}] {label}: {content}")
+    if skipped and lines:
+        # Не молча: пропущенные реплики оставляют во времени разрыв, который
+        # find_coverage_holes затем находит и (при включённых повторах) чинит.
+        logger.warning(
+            "Облачный ASR: в JSON-ответе пропущено %d из %d элементов без start/text; "
+            "образовавшийся разрыв проверит поиск дыр покрытия",
+            skipped,
+            len(items),
+        )
+    return "\n".join(lines) if lines else None
+
+
 def _parse_transcript_with_own_end(
     text: str, *, offset_sec: float = 0.0
 ) -> tuple[list[AsrSegment], list[bool]]:
@@ -385,6 +528,11 @@ def _parse_transcript_with_own_end(
     одной части. `parse_transcript` — тонкая обёртка над этой функцией для
     вызывающего кода, которому флаги не нужны.
     """
+    if text is None or not text.strip() or text.strip() == "None":
+        raise TranscriptParseError("Облачная модель вернула пустой ответ (нет текста расшифровки)")
+    adapted = adapt_json_splits(text)
+    if adapted is not None:
+        text = adapted
     entries: list[tuple[float, str | None, str, float | None]] = []
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -779,17 +927,113 @@ def _rescale_stretched_timestamps(
     if observed_end <= duration_sec * _TIMESTAMP_RESCALE_OVERSHOOT_RATIO:
         return segments, None
     scale = duration_sec / observed_end
-    return (
-        [
-            replace(
-                segment,
-                start=max(0.0, segment.start * scale),
-                end=max(0.0, segment.end * scale),
-            )
-            for segment in segments
-        ],
-        scale,
-    )
+
+    def rescaled(segment: AsrSegment) -> AsrSegment:
+        if segment.timestamp_source:
+            # Реальные пословные таймкоды (вставка локального ремонта дыры)
+            # лежат в настоящем времени файла и растяжению модели не подвержены.
+            return segment
+        return replace(
+            segment,
+            start=max(0.0, segment.start * scale),
+            end=max(0.0, segment.end * scale),
+            words=[
+                replace(
+                    word,
+                    start=max(0.0, word.start * scale),
+                    end=max(0.0, word.end * scale),
+                )
+                for word in segment.words
+            ],
+        )
+
+    return [rescaled(segment) for segment in segments], scale
+
+
+def _monotonic_progress(
+    callback: Callable[[AsrProgress], None] | None,
+) -> Callable[[AsrProgress], None] | None:
+    """Колбэк прогресса, у которого `processed_sec` не откатывается назад
+    (локальный ремонт дыр приходит после последней облачной части)."""
+    if callback is None:
+        return None
+    top = 0.0
+
+    def emit(progress: AsrProgress) -> None:
+        nonlocal top
+        if progress.processed_sec is not None:
+            top = max(top, progress.processed_sec)
+            progress = replace(progress, processed_sec=top)
+        callback(progress)
+
+    return emit
+
+
+def _run_in_daemon_thread(fn: Callable[[], Any]) -> "asyncio.Future[Any]":
+    """Запускает `fn` в daemon-потоке и возвращает future с результатом.
+
+    В отличие от `asyncio.to_thread`, брошенный поток не держит ни
+    `asyncio.run` (он ждёт default-executor при выходе), ни интерпретатор:
+    результат необязательной локальной работы можно не дожидаться.
+    """
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[Any] = loop.create_future()
+
+    def deliver(result: Any, error: BaseException | None) -> None:
+        if future.done():
+            return
+        if error is not None:
+            future.set_exception(error)
+        else:
+            future.set_result(result)
+
+    def target() -> None:
+        try:
+            result, error = fn(), None
+        except BaseException as exc:  # noqa: BLE001 - передаём в future
+            result, error = None, exc
+        with contextlib.suppress(RuntimeError):  # цикл уже закрыт — результат не нужен
+            loop.call_soon_threadsafe(deliver, result, error)
+
+    # Брошенный future не должен ругаться «exception was never retrieved».
+    future.add_done_callback(lambda f: f.cancelled() or f.exception())
+    threading.Thread(target=target, name="local-hole-repair", daemon=True).start()
+    return future
+
+
+def _finalize_segment_ends(
+    accumulated: list[AsrSegment], accumulated_own_end: list[bool], duration_sec: float
+) -> list[AsrSegment]:
+    """Сортирует реплики и назначает итоговые концы (см. комментарии ниже)."""
+    # Сортируем сегменты и их флаги «свой конец» синхронно (zip
+    # сохраняет пары, сортировка — только по времени начала сегмента).
+    paired = sorted(zip(accumulated, accumulated_own_end), key=lambda item: item[0].start)
+    final_segments: list[AsrSegment] = []
+    for i, (seg, own_end_flag) in enumerate(paired):
+        next_start = paired[i + 1][0].start if i + 1 < len(paired) else None
+        # Итоговый сосед по времени (после сшивки частей и отбрасывания
+        # дублей на стыке) может отличаться от того, что было видно на
+        # момент разбора одной части — поэтому санитарная проверка
+        # своего конца повторяется здесь же, ещё раз (см. _resolve_end):
+        # если модель дала конец, но он всё же вылез за пределы
+        # итогового соседа больше чем на допуск — тихо откатываемся к
+        # прежней логике вместо того, чтобы выдать заведомо неверную
+        # границу.
+        is_own_end = (
+            own_end_flag
+            and seg.end > seg.start
+            and (next_start is None or seg.end <= next_start + _END_OVERSHOOT_TOLERANCE_SEC)
+        )
+        if is_own_end:
+            end = min(seg.end, next_start) if next_start is not None else seg.end
+        elif next_start is not None:
+            end = next_start
+        else:
+            end = max(seg.start, duration_sec or seg.end)
+        # `has_explicit_end` доносит признак «это настоящая граница от
+        # модели» до вызывающего кода — см. AsrSegment.has_explicit_end.
+        final_segments.append(replace(seg, end=end, has_explicit_end=is_own_end))
+    return final_segments
 
 
 def _stitch_chunk(
@@ -919,6 +1163,336 @@ def _probe_duration(
         ) from exc
 
 
+def plan_cloud_chunks(
+    duration_sec: float, chunk_minutes: float, overlap_sec: float
+) -> list[tuple[float, float]]:
+    """Return absolute chunk boundaries, including repeated overlap audio."""
+    for name, value in (
+        ("duration_sec", duration_sec),
+        ("chunk_minutes", chunk_minutes),
+        ("overlap_sec", overlap_sec),
+    ):
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"{name} must be finite and non-negative")
+
+    chunk_len = chunk_minutes * 60
+    if duration_sec <= 0:
+        return [(0.0, 0.0)]
+    if duration_sec <= chunk_len or chunk_len <= 0:
+        return [(0.0, duration_sec)]
+
+    parts: list[tuple[float, float]] = []
+    count = math.ceil(duration_sec / chunk_len)
+    for i in range(count):
+        nominal_start = i * chunk_len
+        nominal_end = min((i + 1) * chunk_len, duration_sec)
+        start = 0.0 if i == 0 else max(0.0, nominal_start - overlap_sec)
+        parts.append((start, nominal_end))
+    return parts
+
+
+def _env_float(name: str, default: float, *, allow_zero: bool = False) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    if not math.isfinite(value) or value < 0 or (value == 0 and not allow_zero):
+        return default
+    return value
+
+
+def resolve_chunk_minutes() -> float:
+    """Длина части из SYNC_CLOUD_ASR_CHUNK_MINUTES или DEFAULT_CHUNK_MINUTES."""
+    return _env_float("SYNC_CLOUD_ASR_CHUNK_MINUTES", DEFAULT_CHUNK_MINUTES)
+
+
+def _resolve_hole_retries() -> int:
+    raw = os.getenv("SYNC_CLOUD_ASR_HOLE_RETRIES", "").strip()
+    try:
+        value = int(raw) if raw else DEFAULT_HOLE_RETRIES
+    except ValueError:
+        return DEFAULT_HOLE_RETRIES
+    return value if value >= 0 else DEFAULT_HOLE_RETRIES
+
+
+def _resolve_parse_retries() -> int:
+    raw = os.getenv("SYNC_CLOUD_ASR_PARSE_RETRIES", "").strip()
+    try:
+        value = int(raw) if raw else DEFAULT_PARSE_RETRIES
+    except ValueError:
+        return DEFAULT_PARSE_RETRIES
+    if value < 0:
+        return DEFAULT_PARSE_RETRIES
+    return min(value, MAX_PARSE_RETRIES)
+
+
+def split_hole(hole: tuple[float, float], max_sec: float) -> list[tuple[float, float]]:
+    """Делит дыру на равные куски не длиннее `max_sec` (для повторов)."""
+    start, end = hole
+    length = end - start
+    if max_sec <= 0 or length <= max_sec:
+        return [hole]
+    count = math.ceil(length / max_sec)
+    step = length / count
+    return [
+        (round(start + i * step, 3), end if i == count - 1 else round(start + (i + 1) * step, 3))
+        for i in range(count)
+    ]
+
+
+def _count_words(text: str) -> int:
+    return len(text.split())
+
+
+def find_coverage_holes(
+    segments: list[AsrSegment],
+    own_end_flags: list[bool],
+    part_start: float,
+    part_end: float,
+    *,
+    min_sec: float | None = None,
+    max_wpm: float | None = None,
+    covered_until: float | None = None,
+) -> list[tuple[float, float]]:
+    """Интервалы части, где модель, судя по всему, пропустила речь.
+
+    Дырой считается: (0) начальный интервал от начала части до первой реплики
+    длиной не меньше `min_sec`; если часть перекрывает предыдущую, `covered_until`
+    (номинальная граница, до которой её уже покрыла предыдущая часть) сдвигает
+    начало ТОЛЬКО этого начального интервала (и дыры «вся часть без реплик»),
+    чтобы не повторять платное распознавание зоны перекрытия. На дыры (1)-(3)
+    ниже `covered_until` не влияет: они считаются по фактическим репликам части;
+    (1) интервал реплики без собственного конца от модели
+    (она тянется до начала следующей реплики или до конца части) длиной не
+    меньше `min_sec` при плотности ниже `max_wpm` слов в минуту — это
+    включает «хвост» части; (2) промежуток не меньше `min_sec` между явным
+    концом реплики и началом следующей (или концом части); (3) вся часть
+    без реплик, если она не короче `min_sec`. Длинная реплика с явным концом
+    дырой не считается — это настоящая длинная реплика.
+    """
+    if min_sec is None:
+        min_sec = _env_float("SYNC_CLOUD_ASR_HOLE_MIN_SEC", DEFAULT_HOLE_MIN_SEC)
+    if max_wpm is None:
+        max_wpm = _env_float("SYNC_CLOUD_ASR_HOLE_MAX_WPM", DEFAULT_HOLE_MAX_WPM, allow_zero=True)
+    lead_start = part_start if covered_until is None else max(part_start, covered_until)
+    if not segments:
+        return [(lead_start, part_end)] if part_end - lead_start >= min_sec else []
+
+    holes: list[tuple[float, float]] = []
+    if segments[0].start - lead_start >= min_sec:
+        holes.append((lead_start, segments[0].start))
+    for i, seg in enumerate(segments):
+        has_own_end = i < len(own_end_flags) and own_end_flags[i] and seg.end > seg.start
+        next_start = segments[i + 1].start if i + 1 < len(segments) else part_end
+        if has_own_end:
+            gap_start = min(seg.end, next_start)
+            if next_start - gap_start >= min_sec:
+                holes.append((gap_start, next_start))
+            continue
+        span = next_start - seg.start
+        if span >= min_sec and _count_words(seg.text) / (span / 60.0) < max_wpm:
+            holes.append((seg.start, next_start))
+    return holes
+
+
+def _merge_ranges(ranges: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    merged: list[tuple[float, float]] = []
+    for start, end in sorted(ranges):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _range_is_dense(segments: list[AsrSegment], start: float, end: float, max_wpm: float) -> bool:
+    """Интервал реально закрыт плотной речью реплик, начавшихся внутри него."""
+    if end <= start:
+        return False
+    words = sum(_count_words(seg.text) for seg in segments if start <= seg.start < end)
+    return words / ((end - start) / 60.0) >= max_wpm
+
+
+def _build_coverage_report(
+    segments: list[AsrSegment],
+    unrecovered: list[tuple[float, float]],
+    *,
+    holes_detected: int,
+    holes_repaired: int,
+    word_count: int,
+    duration_sec: float,
+    local_repaired: list[tuple[float, float]] | None = None,
+    silent: list[tuple[float, float]] | None = None,
+    local_repair: dict[str, Any] | None = None,
+    holes_skipped_silent: int = 0,
+    hole_vad: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Отчёт о покрытии: сколько дыр найдено/починено и что осталось.
+
+    Нерасшифрованный интервал, который реально закрыт плотной речью
+    соседней (перекрывающейся) части, из отчёта исключается. Интервалы,
+    восстановленные локальным Whisper (`local_repaired_ranges`, а
+    `holes_repaired_local` — их число) и признанные тишиной по VAD
+    (`silent_ranges`), в `unrecovered_*` не входят. Дыры, признанные тишиной
+    VAD ещё до платного облачного повтора, входят в `silent_ranges`, их число
+    — `holes_skipped_silent` (в `holes_detected` они тоже учтены).
+    """
+    max_wpm = _env_float("SYNC_CLOUD_ASR_HOLE_MAX_WPM", DEFAULT_HOLE_MAX_WPM, allow_zero=True)
+    ranges: list[list[float]] = []
+    for start, end in _merge_ranges(unrecovered):
+        if _range_is_dense(segments, start, end, max_wpm):
+            continue
+        ranges.append([round(start, 3), round(end, 3)])
+    silent_ranges = [[round(a, 3), round(b, 3)] for a, b in _merge_ranges(silent or [])]
+    return {
+        "holes_detected": holes_detected,
+        "holes_repaired": holes_repaired,
+        "holes_skipped_silent": holes_skipped_silent,
+        "hole_vad": hole_vad or {},
+        "holes_repaired_local": len(local_repaired or []),
+        "local_repaired_ranges": [[round(a, 3), round(b, 3)] for a, b in (local_repaired or [])],
+        "silent_ranges": silent_ranges,
+        "silent_sec": round(sum(b - a for a, b in silent_ranges), 3),
+        "local_repair": local_repair or {},
+        "unrecovered_sec": round(sum(end - start for start, end in ranges), 3),
+        "unrecovered_ranges": ranges,
+        "words_per_minute": round(word_count / (duration_sec / 60.0), 2)
+        if duration_sec > 0
+        else 0.0,
+    }
+
+
+def _resolve_max_output_tokens() -> int:
+    raw = os.getenv("SYNC_CLOUD_ASR_MAX_TOKENS", "").strip()
+    try:
+        value = int(raw) if raw else DEFAULT_MAX_OUTPUT_TOKENS
+    except ValueError:
+        return DEFAULT_MAX_OUTPUT_TOKENS
+    return value if value > 0 else DEFAULT_MAX_OUTPUT_TOKENS
+
+
+class _ChunkCache:
+    """Сохранённые ответы успешно разобранных частей одной записи.
+
+    Длинная запись режется на платные запросы-части; если часть N падает,
+    части 1..N-1 уже оплачены. Их ответы лежат в каталоге кэша и при повторном
+    запуске берутся оттуда, так что повторяются (и оплачиваются) только
+    неудавшиеся части.
+
+    Каталог: параметр ``cache_dir`` (проектный кэш, например ``work/transcripts/
+    asr-chunks``, его передаёт sync-фаза через ``cloud_options``), иначе
+    переменная ``SYNC_CLOUD_ASR_CHUNK_CACHE_DIR``, иначе системный temp-каталог.
+    Рядом с исходным медиа ничего не создаётся.
+
+    Ключ файла - sha256 от содержимого аудио, модели, языка, нарезки (части,
+    длина, нахлёст) и прочих параметров; ответ части дополнительно привязан к
+    её границам и хэшу промпта. Любое изменение - кэш не применяется. Запись
+    атомарна (tmp + os.replace). После полного успеха файл удаляется. Сбои
+    чтения/записи отключают кэш, распознавание от этого не ломается.
+    """
+
+    def __init__(
+        self,
+        audio_path: Path,
+        key_parts: list[Any],
+        cache_dir: Path | str | None = None,
+    ) -> None:
+        self.path: Path | None = None
+        self._chunks: dict[str, dict[str, Any]] = {}
+        self._key = ""
+        if os.getenv("SYNC_CLOUD_ASR_CHUNK_CACHE", "1").strip().lower() in {
+            "0",
+            "false",
+            "no",
+            "off",
+        }:
+            return
+        audio_digest = hashlib.sha256()
+        try:
+            with audio_path.open("rb") as handle:
+                for block in iter(lambda: handle.read(1 << 20), b""):
+                    audio_digest.update(block)
+        except OSError:
+            return  # нет файла на диске (например, мок в тестах) - нечего привязывать
+        self._key = hashlib.sha256(
+            json.dumps([audio_digest.hexdigest(), *key_parts], ensure_ascii=False).encode()
+        ).hexdigest()
+        directory = cache_dir or os.getenv("SYNC_CLOUD_ASR_CHUNK_CACHE_DIR", "").strip()
+        base = (
+            Path(directory) if directory else Path(tempfile.gettempdir()) / "rough_cut_asr_chunks"
+        )
+        self.path = base / f"{self._key[:32]}.json"
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if isinstance(data, dict) and data.get("key") == self._key:
+            chunks = data.get("chunks")
+            if isinstance(chunks, dict):
+                self._chunks = {str(k): v for k, v in chunks.items() if isinstance(v, dict)}
+
+    @staticmethod
+    def _prompt_hash(prompt: str) -> str:
+        return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+
+    @property
+    def stored(self) -> int:
+        return len(self._chunks)
+
+    def get(self, idx: int, part_start: float, part_end: float, prompt: str) -> str | None:
+        item = self._chunks.get(str(idx))
+        if (
+            item is None
+            or item.get("start") != part_start
+            or item.get("end") != part_end
+            or item.get("prompt") != self._prompt_hash(prompt)
+            or not isinstance(item.get("content"), str)
+        ):
+            return None
+        return item["content"]
+
+    def drop(self, idx: int) -> None:
+        if self._chunks.pop(str(idx), None) is not None:
+            self._write()
+
+    def store(
+        self, idx: int, part_start: float, part_end: float, prompt: str, content: str
+    ) -> None:
+        self._chunks[str(idx)] = {
+            "start": part_start,
+            "end": part_end,
+            "prompt": self._prompt_hash(prompt),
+            "content": content,
+        }
+        self._write()
+
+    def clear(self) -> None:
+        self._chunks = {}
+        if self.path is not None:
+            with contextlib.suppress(OSError):
+                self.path.unlink()
+
+    def _write(self) -> None:
+        if self.path is None:
+            return
+        tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(
+                json.dumps({"key": self._key, "chunks": self._chunks}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            os.replace(tmp, self.path)
+        except OSError:
+            logger.warning("Облачный ASR: не удалось сохранить кэш частей", exc_info=True)
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            self.path = None
+
+
 class CloudAudioAsrAdapter:
     """ASR-адаптер поверх облачной модели с аудио-входом.
 
@@ -938,7 +1512,7 @@ class CloudAudioAsrAdapter:
         language: str = "ru",
         base_url: str | None = None,
         api_key: str | None = None,
-        chunk_minutes: float = DEFAULT_CHUNK_MINUTES,
+        chunk_minutes: float | None = None,
         overlap_sec: float | None = None,
         timeout_sec: float = DEFAULT_TIMEOUT_SEC,
         reasoning_effort: str | None = "minimal",
@@ -946,8 +1520,11 @@ class CloudAudioAsrAdapter:
         ffmpeg: str = "ffmpeg",
         ffprobe: str = "ffprobe",
         max_retries: int | None = None,
+        chunk_cache_dir: Path | str | None = None,
     ) -> None:
         self.model = model
+        # Каталог кэша успешных частей (см. _ChunkCache); None - env/temp.
+        self._chunk_cache_dir = chunk_cache_dir
         self.language = language
         resolved_base_url = (
             base_url
@@ -956,9 +1533,11 @@ class CloudAudioAsrAdapter:
         )
         self._base_url = resolved_base_url.rstrip("/")
         self._api_key = api_key if api_key is not None else _resolve_api_key()
-        self.chunk_minutes = chunk_minutes
+        # chunk_minutes не задан явно — SYNC_CLOUD_ASR_CHUNK_MINUTES, иначе
+        # DEFAULT_CHUNK_MINUTES (5 мин).
+        self.chunk_minutes = chunk_minutes if chunk_minutes is not None else resolve_chunk_minutes()
         # overlap_sec не задан явно — берём из переменной окружения
-        # SYNC_CLOUD_ASR_OVERLAP_SEC, иначе DEFAULT_OVERLAP_SEC (60 c).
+        # SYNC_CLOUD_ASR_OVERLAP_SEC, иначе DEFAULT_OVERLAP_SEC (20 c).
         if overlap_sec is not None:
             self.overlap_sec = overlap_sec
         else:
@@ -968,6 +1547,7 @@ class CloudAudioAsrAdapter:
             except ValueError:
                 self.overlap_sec = DEFAULT_OVERLAP_SEC
         self.timeout_sec = timeout_sec
+        self._max_output_tokens = _resolve_max_output_tokens()
         self._reasoning_effort = reasoning_effort
         self._http_client = http_client
         self._ffmpeg = ffmpeg
@@ -1004,20 +1584,7 @@ class CloudAudioAsrAdapter:
 
     def _plan_chunks(self, duration_sec: float) -> list[tuple[float, float]]:
         """Части файла (начало, конец) в абсолютных секундах с перекрытием."""
-        chunk_len = self.chunk_minutes * 60
-        if duration_sec <= 0:
-            return [(0.0, 0.0)]
-        if duration_sec <= chunk_len or chunk_len <= 0:
-            return [(0.0, duration_sec)]
-
-        parts: list[tuple[float, float]] = []
-        count = math.ceil(duration_sec / chunk_len)
-        for i in range(count):
-            nominal_start = i * chunk_len
-            nominal_end = min((i + 1) * chunk_len, duration_sec)
-            start = 0.0 if i == 0 else max(0.0, nominal_start - self.overlap_sec)
-            parts.append((start, nominal_end))
-        return parts
+        return plan_cloud_chunks(duration_sec, self.chunk_minutes, self.overlap_sec)
 
     def _probe_duration(self, media_path: Path) -> float:
         try:
@@ -1147,6 +1714,10 @@ class CloudAudioAsrAdapter:
                 await task
             raise asyncio.CancelledError("Распознавание отменено пользователем")
         finally:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
             if not cancel_task.done():
                 cancel_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -1159,6 +1730,10 @@ class CloudAudioAsrAdapter:
         *,
         prompt: str,
         cancel: asyncio.Event | None = None,
+        budget: CostBudget | None = None,
+        duration_sec: float = 0.0,
+        budget_callback: Callable[[dict[str, float]], None] | None = None,
+        deadline_monotonic: float | None = None,
     ) -> tuple[str, float | None, dict]:
         payload: dict[str, Any] = {
             "model": self.model,
@@ -1175,6 +1750,7 @@ class CloudAudioAsrAdapter:
                 }
             ],
             "temperature": 0.0,
+            "max_tokens": self._max_output_tokens,
             # Без этого флага OpenRouter не включает в ответ `usage.cost` —
             # `_extract_cost` всегда получал бы None, и вся отчётность по
             # деньгам (см. CloudAudioAsrError.cost_usd, total_cost ниже)
@@ -1197,14 +1773,45 @@ class CloudAudioAsrAdapter:
             attempt += 1
             if cancel is not None and cancel.is_set():
                 raise asyncio.CancelledError("Распознавание отменено пользователем")
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                raise TimeoutError("Cloud ASR transcription exceeded its deadline")
+            reservation_id = None
+            if budget is not None:
+                reservation_id = budget.reserve_attempt(duration_sec)
+                _publish_budget(budget, budget_callback)
+            # A callback can request cancellation before this paid attempt.
+            if cancel is not None and cancel.is_set():
+                raise asyncio.CancelledError("Распознавание отменено пользователем")
+            # Synchronous callbacks can consume the remaining allowance while
+            # the event loop is unable to deliver asyncio's timeout callback.
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                raise TimeoutError("Cloud ASR transcription exceeded its deadline")
+            request_timeout = self.timeout_sec
+            if deadline_monotonic is not None:
+                request_timeout = min(request_timeout, deadline_monotonic - time.monotonic())
+                if request_timeout <= 0:
+                    raise TimeoutError("Cloud ASR transcription exceeded its deadline")
             try:
                 resp = await self._await_cancellable(
-                    client.post(self._chat_url, headers=self._headers(), json=payload), cancel
+                    client.post(
+                        self._chat_url,
+                        headers=self._headers(),
+                        json=payload,
+                        timeout=request_timeout,
+                    ),
+                    cancel,
                 )
             except httpx.HTTPError as exc:
                 if attempt >= self._max_retries:
+                    detail = str(exc)
+                    if isinstance(exc, httpx.TimeoutException):
+                        # Timeout messages may be empty. Keep the category in
+                        # the text that survives runner wrapping and IPC.
+                        detail = f"HTTP timeout ({type(exc).__name__})" + (
+                            f": {detail}" if detail else ""
+                        )
                     raise CloudAudioAsrError(
-                        f"Ошибка сети при запросе к облачной ASR-модели после {attempt} попыток: {exc}"
+                        f"Ошибка сети при запросе к облачной ASR-модели после {attempt} попыток: {detail}"
                     ) from exc
                 logger.warning(
                     "Облачный ASR: сетевая ошибка (попытка %d/%d), повтор",
@@ -1243,6 +1850,12 @@ class CloudAudioAsrAdapter:
                 ) from exc
             break
 
+        usage = data.get("usage") or {}
+        cost = self._extract_cost(usage)
+        if budget is not None and reservation_id is not None:
+            budget.settle(reservation_id, cost)
+            _publish_budget(budget, budget_callback)
+
         try:
             content = data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:
@@ -1254,11 +1867,367 @@ class CloudAudioAsrAdapter:
             # Некоторые провайдеры возвращают content частями (list of parts).
             content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
 
-        usage = data.get("usage") or {}
-        cost = self._extract_cost(usage)
+        if content is None:
+            # Провайдер вернул `content: null` - это пустой ответ, а не "None".
+            content = ""
         return str(content), cost, data
 
     # -- низкоуровневый прогон -------------------------------------------------
+
+    async def _repair_hole(
+        self,
+        client: httpx.AsyncClient,
+        audio_path: Path,
+        hole: tuple[float, float],
+        segments: list[AsrSegment],
+        own_end: list[bool],
+        *,
+        part_start: float,
+        part_end: float,
+        prompt: str,
+        cancel: asyncio.Event | None,
+        budget: CostBudget | None,
+        budget_callback: Callable[[dict[str, float]], None] | None,
+        deadline_monotonic: float | None,
+        retries: int,
+        label_map: dict[str, str] | None = None,
+    ) -> tuple[list[AsrSegment], list[bool], float | None, list[dict], bool, bool]:
+        """Повторно распознаёт один интервал-дыру (с полем) и вклеивает результат.
+
+        Возвращает (сегменты, флаги, стоимость повторов или None, сырые ответы,
+        восстановлена ли дыра, исчерпан ли бюджет). Ошибка запроса
+        (`CloudAudioAsrError`) или разбора не валит файл — дыра остаётся как
+        есть. Отмена пробрасывается. Нехватка бюджета (`CostBudgetExceeded`)
+        тоже не валит уже оплаченный файл: повтор пропускается, дыра остаётся
+        невосстановленной, а вызывающий код перестаёт чинить остальные дыры.
+        """
+        hole_start, hole_end = hole
+        pad_start = max(part_start, hole_start - _HOLE_PAD_SEC)
+        pad_end = min(part_end, hole_end + _HOLE_PAD_SEC)
+        old_words = sum(
+            _count_words(seg.text) for seg in segments if hole_start - 0.01 <= seg.start < hole_end
+        )
+        cost_total: float | None = None
+        raws: list[dict] = []
+        for _attempt in range(retries):
+            if cancel is not None and cancel.is_set():
+                raise asyncio.CancelledError("Распознавание отменено пользователем")
+            try:
+                mp3_bytes = await self._extract_chunk_mp3(
+                    audio_path, pad_start, pad_end - pad_start
+                )
+                content, cost, raw = await self._call_model(
+                    client,
+                    base64.b64encode(mp3_bytes).decode("ascii"),
+                    prompt=prompt,
+                    cancel=cancel,
+                    budget=budget,
+                    duration_sec=pad_end - pad_start,
+                    budget_callback=budget_callback,
+                    deadline_monotonic=deadline_monotonic,
+                )
+            except CostBudgetExceeded as exc:
+                logger.warning(
+                    "Облачный ASR: повтор дыры %.1f–%.1f с пропущен — бюджет: %s",
+                    hole_start,
+                    hole_end,
+                    exc,
+                )
+                return segments, own_end, cost_total, raws, False, True
+            except CloudAudioAsrError as exc:
+                logger.warning(
+                    "Облачный ASR: повтор дыры %.1f–%.1f с не удался: %s",
+                    hole_start,
+                    hole_end,
+                    exc,
+                )
+                continue
+            raws.append(raw)
+            if cost is not None:
+                cost_total = (cost_total or 0.0) + cost
+            if finish_reason(raw) == "length":
+                continue
+            try:
+                transcript_text, _legend = split_transcript_and_legend(content)
+                new_segments, new_own_end = _parse_transcript_with_own_end(
+                    transcript_text, offset_sec=pad_start
+                )
+            except Exception:
+                logger.warning("Облачный ASR: не удалось разобрать повтор дыры", exc_info=True)
+                continue
+            kept = [
+                (
+                    replace(seg, speaker=label_map.get(seg.speaker, seg.speaker))
+                    if label_map and seg.speaker is not None
+                    else seg,
+                    flag,
+                )
+                for seg, flag in zip(new_segments, new_own_end)
+                if hole_start - 0.5 <= seg.start < hole_end
+            ]
+            new_words = sum(_count_words(seg.text) for seg, _flag in kept)
+            if new_words <= old_words:
+                continue
+            # Вклеиваем любой прирост, но восстановленной считаем дыру только
+            # с нормальной плотностью речи: одно слово на минуты — всё ещё дыра.
+            hole_minutes = max(hole_end - hole_start, 1e-6) / 60.0
+            max_wpm = _env_float(
+                "SYNC_CLOUD_ASR_HOLE_MAX_WPM", DEFAULT_HOLE_MAX_WPM, allow_zero=True
+            )
+            repaired = new_words / hole_minutes >= max_wpm
+            remaining = [
+                (seg, flag)
+                for seg, flag in zip(segments, own_end)
+                if not (hole_start - 0.01 <= seg.start < hole_end)
+            ]
+            merged = sorted(remaining + kept, key=lambda item: item[0].start)
+            return [m[0] for m in merged], [m[1] for m in merged], cost_total, raws, repaired, False
+        return segments, own_end, cost_total, raws, False, False
+
+    async def _prefilter_holes_by_vad(
+        self,
+        audio_path: Path,
+        pending: list[tuple[tuple[float, float], float, float, str, dict[str, str]]],
+        *,
+        duration_sec: float,
+        cancel: asyncio.Event | None,
+        deadline_monotonic: float | None,
+        on_progress: Callable[[AsrProgress], None] | None,
+    ) -> tuple[
+        list[tuple[tuple[float, float], float, float, str, dict[str, str]]],
+        list[tuple[float, float]],
+        int,
+        dict[str, Any],
+    ]:
+        """VAD-проверка дыр до платного облачного повтора.
+
+        Возвращает (дыры для облака, тишина, число пропущенных как тишина,
+        отчёт). Тишина не уходит в облако и записывается в `silent_ranges`;
+        дыра с речью только на части сужается до неё (с полем). Любой сбой
+        проверки оставляет дыры как есть — повтор идёт как раньше.
+        """
+        reason: str | None
+        try:
+            reason = local_hole_repair.hole_vad_unavailable_reason()
+        except Exception as exc:  # проверка наличия движка не должна валить прогон
+            reason = f"{type(exc).__name__}: {exc}"
+        if reason is not None:
+            return pending, [], 0, {"enabled": False, "skipped_reason": reason}
+        if not pending:
+            return pending, [], 0, {"enabled": True, "checked": 0}
+        settings = local_hole_repair.LocalRepairSettings.from_env()
+        soft_deadline = deadline_monotonic
+        if deadline_monotonic is not None:
+            soft_deadline = deadline_monotonic - settings.deadline_reserve_sec
+        abort = threading.Event()
+        progress_sink = on_progress
+
+        def guarded_progress(progress: AsrProgress) -> None:
+            if progress_sink is not None and not abort.is_set():
+                progress_sink(progress)
+
+        future = _run_in_daemon_thread(
+            lambda: local_hole_repair.prefilter_holes(
+                audio_path,
+                [item[0] for item in pending],
+                duration_sec=duration_sec,
+                settings=settings,
+                cancel=cancel,
+                deadline_monotonic=soft_deadline,
+                on_progress=guarded_progress if on_progress is not None else None,
+                ffmpeg=self._ffmpeg,
+                abort=abort,
+            )
+        )
+        report: dict[str, Any] = {
+            "enabled": True,
+            "checked": len(pending),
+            "min_speech_sec": settings.min_speech_sec,
+        }
+        try:
+            timeout = None if soft_deadline is None else max(0.0, soft_deadline - time.monotonic())
+            done, _ = await asyncio.wait({future}, timeout=timeout)
+            if not done:
+                abort.set()
+                done, _ = await asyncio.wait({future}, timeout=2.0)
+        except BaseException:
+            abort.set()
+            raise
+        if not done:
+            abort.set()
+            report["stopped"] = "deadline"
+            return pending, [], 0, report
+        try:
+            outcome = future.result()
+        except Exception as exc:
+            logger.warning("VAD-проверка дыр не выполнена: %s", exc, exc_info=True)
+            report["errors"] = [{"error": f"{type(exc).__name__}: {exc}"}]
+            return pending, [], 0, report
+        if outcome.stopped == "cancelled" or (cancel is not None and cancel.is_set()):
+            raise asyncio.CancelledError("Распознавание отменено пользователем")
+        if outcome.stopped:
+            report["stopped"] = outcome.stopped
+        report["narrowed"] = outcome.narrowed
+        report["errors"] = outcome.errors
+        kept: list[tuple[tuple[float, float], float, float, str, dict[str, str]]] = []
+        for item, pieces in zip(pending, outcome.keep):
+            for piece in pieces:
+                kept.append((piece, *item[1:]))
+        return kept, outcome.silent, outcome.skipped_silent, report
+
+    async def _repair_unrecovered_locally(
+        self,
+        audio_path: Path,
+        segments: list[AsrSegment],
+        own_end: list[bool],
+        unrecovered: list[tuple[float, float]],
+        *,
+        language: str,
+        duration_sec: float,
+        cancel: asyncio.Event | None,
+        deadline_monotonic: float | None,
+        on_progress: Callable[[AsrProgress], None] | None,
+    ) -> tuple[
+        list[AsrSegment],
+        list[bool],
+        list[tuple[float, float]],
+        list[tuple[float, float]],
+        list[tuple[float, float]],
+        dict[str, Any],
+    ]:
+        """Локальный проход по неисправленным дырам; не валит распознавание.
+
+        Возвращает (сегменты, флаги, оставшиеся дыры, починенные локально,
+        тишина, отчёт). Если ремонт выключен или faster-whisper недоступен,
+        дыры возвращаются как есть, причина — в отчёте.
+
+        Локальная фаза необязательна и обязана деградировать, а не ронять
+        облачный результат: у неё свой мягкий дедлайн (общий минус запас
+        `deadline_reserve_sec`, и/или `max_sec`) строго раньше общего. По его
+        истечении поток получает сигнал остановки; если он не успел
+        остановиться (загрузка модели не вызывает колбэков), его результат
+        не ждём: поток работает на копиях и после сигнала не пишет наружу и
+        не вызывает `on_progress`. Дыры остаются unrecovered, `stopped` —
+        "deadline".
+        """
+        settings = local_hole_repair.LocalRepairSettings.from_env()
+        from . import index_retiming  # lazy: index_retiming imports this module
+
+        if index_retiming.retime_enabled_and_available():
+            # The whole-file local pass (retime) fills the holes from its own words;
+            # clip-by-clip repair would run Whisper on the same audio twice. When the
+            # retime is rejected or fails, the cached-index repair takes over.
+            return (
+                segments,
+                own_end,
+                unrecovered,
+                [],
+                [],
+                {"enabled": settings.enabled, "skipped_reason": "handled-by-retime"},
+            )
+        try:
+            skipped = local_hole_repair.unavailable_reason(settings)
+        except Exception as exc:  # проверка наличия движка не должна валить прогон
+            skipped = f"{type(exc).__name__}: {exc}"
+        if skipped is not None:
+            report: dict[str, Any] = {"enabled": settings.enabled, "skipped_reason": skipped}
+            return segments, own_end, unrecovered, [], [], report
+        max_wpm = _env_float("SYNC_CLOUD_ASR_HOLE_MAX_WPM", DEFAULT_HOLE_MAX_WPM, allow_zero=True)
+        merged = _merge_ranges(unrecovered)
+        sparse = [r for r in merged if not _range_is_dense(segments, r[0], r[1], max_wpm)]
+        dense = [r for r in merged if r not in sparse]
+        report = {
+            "enabled": True,
+            "model": settings.model,
+            "margin_sec": settings.margin_sec,
+            "min_speech_sec": settings.min_speech_sec,
+            "words_added": 0,
+            "errors": [],
+        }
+        if not sparse:
+            return segments, own_end, unrecovered, [], [], report
+        # Дыры посчитаны в шкале модели. Если шкала растянута, позже она будет
+        # сжата, и локальные (реальные) таймкоды легли бы не туда.
+        _, stretched_scale = _rescale_stretched_timestamps(
+            _finalize_segment_ends(segments, own_end, duration_sec), duration_sec
+        )
+        if stretched_scale is not None:
+            report["skipped_reason"] = (
+                f"timestamp scale is stretched (x{stretched_scale:.3f}): "
+                "holes are measured in the wrong time"
+            )
+            return segments, own_end, unrecovered, [], [], report
+
+        now = time.monotonic()
+        soft_deadline = deadline_monotonic
+        if deadline_monotonic is not None:
+            soft_deadline = deadline_monotonic - settings.deadline_reserve_sec
+        if settings.max_sec > 0:
+            own_limit = now + settings.max_sec
+            soft_deadline = own_limit if soft_deadline is None else min(soft_deadline, own_limit)
+        if soft_deadline is not None and now >= soft_deadline:
+            report["stopped"] = "deadline"
+            return segments, own_end, unrecovered, [], [], report
+
+        abort = threading.Event()
+        # Колбэк прогресса живёт только пока результат нужен.
+        guarded_progress: Callable[[AsrProgress], None] | None = None
+        if on_progress is not None:
+            progress_sink = on_progress
+
+            def guarded_progress(progress: AsrProgress) -> None:
+                if not abort.is_set():
+                    progress_sink(progress)
+
+        future = _run_in_daemon_thread(
+            lambda: local_hole_repair.repair_holes_locally(
+                audio_path,
+                sparse,
+                segments,
+                own_end,
+                duration_sec=duration_sec,
+                language=language,
+                settings=settings,
+                cancel=cancel,
+                deadline_monotonic=soft_deadline,
+                on_progress=guarded_progress,
+                ffmpeg=self._ffmpeg,
+                abort=abort,
+            )
+        )
+        try:
+            timeout = None if soft_deadline is None else max(0.0, soft_deadline - time.monotonic())
+            done, _ = await asyncio.wait({future}, timeout=timeout)
+            if not done:
+                # Дедлайн в непрерываемом месте: просим остановиться и даём
+                # короткую отсрочку (колбэк движка успеет сработать), но не ждём.
+                abort.set()
+                grace = min(2.0, settings.deadline_reserve_sec / 2.0)
+                done, _ = await asyncio.wait({future}, timeout=grace)
+        except BaseException:
+            abort.set()  # отмена/дедлайн снаружи: брошенный поток молчит
+            raise
+        if not done:
+            logger.warning("Локальный ремонт дыр не уложился в дедлайн; результат без него")
+            report["stopped"] = "deadline"
+            report["abandoned"] = True
+            return segments, own_end, unrecovered, [], [], report
+        try:
+            outcome = future.result()
+        except Exception as exc:
+            logger.warning("Локальный ремонт дыр не выполнен: %s", exc, exc_info=True)
+            report["errors"] = [{"error": f"{type(exc).__name__}: {exc}"}]
+            return segments, own_end, unrecovered, [], [], report
+        if outcome.stopped == "cancelled" or (cancel is not None and cancel.is_set()):
+            raise asyncio.CancelledError("Распознавание отменено пользователем")
+        return (
+            outcome.segments,
+            outcome.own_end,
+            outcome.unrecovered + dense,
+            outcome.repaired,
+            outcome.silent,
+            outcome.report,
+        )
 
     async def transcribe_words(
         self,
@@ -1267,17 +2236,46 @@ class CloudAudioAsrAdapter:
         language: str = "ru",
         on_progress: Callable[[AsrProgress], None] | None = None,
         cancel: asyncio.Event | None = None,
+        budget: CostBudget | None = None,
+        budget_callback: Callable[[dict[str, float]], None] | None = None,
+        deadline_monotonic: float | None = None,
+        duration_sec: float | None = None,
+        chunk_cache_dir: Path | str | None = None,
     ) -> AsrRunResult:
         self._require_available()
+        on_progress = _monotonic_progress(on_progress)
         audio_path = Path(audio_path)
         # _probe_duration — синхронный subprocess.run (см. модульную функцию
         # _probe_duration выше) с таймаутом до _PROBE_TIMEOUT_SEC (60 с):
         # вызванный напрямую внутри этой корутины, он блокировал бы event
         # loop на всё это время. asyncio.to_thread выносит блокирующий вызов
         # в отдельный поток.
-        duration_sec = await asyncio.to_thread(self._probe_duration, audio_path)
+        if duration_sec is None:
+            duration_sec = await asyncio.to_thread(self._probe_duration, audio_path)
+        else:
+            # A final-review preflight has already accepted this WAV duration.
+            # Reprobing can move chunk boundaries and alter confirmed cost.
+            duration_sec = float(duration_sec)
+            if not math.isfinite(duration_sec) or duration_sec <= 0:
+                raise ValueError("duration_sec must be a finite positive number")
         parts = self._plan_chunks(duration_sec)
         chunk_len = self.chunk_minutes * 60
+        # Кэш успешных частей: ключ - hash аудио, модель, язык, нарезка и
+        # параметры запроса (промпт каждой части проверяется отдельно).
+        chunk_cache = await asyncio.to_thread(
+            _ChunkCache,
+            audio_path,
+            [
+                self.model,
+                language or self.language,
+                [list(part) for part in parts],
+                self.chunk_minutes,
+                self.overlap_sec,
+                self._max_output_tokens,
+                self._reasoning_effort,
+            ],
+            chunk_cache_dir if chunk_cache_dir is not None else self._chunk_cache_dir,
+        )
 
         client = self._http_client
         own_client = False
@@ -1300,77 +2298,159 @@ class CloudAudioAsrAdapter:
         # описание) — передаётся в промпт следующей части (пункт 2 защиты) и
         # используется при склейке меток после сборки всех частей (пункт 3).
         speaker_descriptions: dict[str, str] = {}
+        holes_detected = 0
+        hole_split_sec = _env_float("SYNC_CLOUD_ASR_HOLE_SPLIT_SEC", DEFAULT_HOLE_SPLIT_SEC)
+        pending_holes: list[tuple[tuple[float, float], float, float, str, dict[str, str]]] = []
+        holes_repaired = 0
+        unrecovered: list[tuple[float, float]] = []
+        local_repaired: list[tuple[float, float]] = []
+        silent: list[tuple[float, float]] = []
+        local_report: dict[str, Any] = {}
+        vad_silent: list[tuple[float, float]] = []
+        holes_skipped_silent = 0
+        hole_vad_report: dict[str, Any] = {}
 
         try:
             for idx, (part_start, part_end) in enumerate(parts):
                 if cancel is not None and cancel.is_set():
                     raise asyncio.CancelledError("Распознавание отменено пользователем")
 
-                mp3_bytes = await self._extract_chunk_mp3(
-                    audio_path, part_start, part_end - part_start
-                )
-                audio_b64 = base64.b64encode(mp3_bytes).decode("ascii")
-
                 prompt = _build_prompt(
                     speaker_descriptions if idx > 0 else None,
                     next_number=next_speaker_number,
                 )
-                try:
-                    content, cost, raw = await self._call_model(
-                        client, audio_b64, prompt=prompt, cancel=cancel
+                part_segments: list[AsrSegment] | None = None
+                part_own_end: list[bool] = []
+                legend_text: str | None = None
+                cached_content = chunk_cache.get(idx, part_start, part_end, prompt)
+                if cached_content is not None:
+                    # Часть уже оплачена прошлым запуском: запрос не нужен.
+                    try:
+                        transcript_text, legend_text = split_transcript_and_legend(cached_content)
+                        part_segments, part_own_end = _parse_transcript_with_own_end(
+                            transcript_text, offset_sec=part_start
+                        )
+                    except Exception:
+                        chunk_cache.drop(idx)
+                        part_segments = None
+                if part_segments is None:
+                    mp3_bytes = await self._extract_chunk_mp3(
+                        audio_path, part_start, part_end - part_start
                     )
-                except CloudAudioAsrError as exc:
-                    # Ретраи внутри _call_model уже исчерпаны для ЭТОГО чанка —
-                    # запрос окончательно не удался. Если предыдущие чанки уже
-                    # были успешно оплачены (cost_found), эта стоимость не
-                    # должна пропасть молча вместе с исключением: приложим её
-                    # к ошибке (см. CloudAudioAsrError.cost_usd), чтобы
-                    # вызывающий код и логи не потеряли информацию об уже
-                    # потраченных деньгах.
-                    if cost_found:
-                        raise CloudAudioAsrError(
-                            f"{exc} (уже потрачено ~{total_cost:.4f} USD на {idx} из "
-                            f"{len(parts)} успешно распознанных частях записи — эта работа "
-                            "оплачена и не потеряна, но текущий запуск придётся повторить)",
-                            cost_usd=total_cost,
-                        ) from exc
-                    raise
-                raw_responses.append(raw)
-                if cost is not None:
-                    total_cost += cost
-                    cost_found = True
-
-                try:
-                    transcript_text, legend_text = split_transcript_and_legend(content)
-                    part_segments, part_own_end = _parse_transcript_with_own_end(
-                        transcript_text, offset_sec=part_start
-                    )
-                except Exception as exc:
-                    # Запрос к модели уже оплачен (см. total_cost выше) —
-                    # если разбор её ответа не удался (например, модель
-                    # вернула текст без ожидаемой разметки таймкодов), эта
-                    # уже потраченная сумма не должна пропасть молча вместе
-                    # с TranscriptParseError/иным исключением парсера,
-                    # которое вызывающий код (ловит только
-                    # CloudAudioAsrError) не перехватит.
-                    raise CloudAudioAsrError(
-                        f"Не удалось разобрать ответ облачной ASR-модели для части "
-                        f"{idx + 1} из {len(parts)}: {exc}"
-                        + (
-                            f" (уже потрачено ~{total_cost:.4f} USD на {idx} из "
-                            f"{len(parts)} успешно распознанных частях записи — эта "
-                            "работа оплачена и не потеряна, но текущий запуск придётся "
-                            "повторить)"
-                            if cost_found
-                            else ""
-                        ),
-                        cost_usd=total_cost if cost_found else None,
-                    ) from exc
+                    audio_b64 = base64.b64encode(mp3_bytes).decode("ascii")
+                    # Ограниченный повтор ТОЛЬКО этой части, если ответ пустой /
+                    # не разобрался. Каждый повтор идёт через _call_model, то есть
+                    # через budget/budget_callback и deadline_monotonic.
+                    max_attempts = 1 + _resolve_parse_retries()
+                    attempt = 0
+                    while True:
+                        attempt += 1
+                        try:
+                            content, cost, raw = await self._call_model(
+                                client,
+                                audio_b64,
+                                prompt=prompt,
+                                cancel=cancel,
+                                budget=budget,
+                                duration_sec=part_end - part_start,
+                                budget_callback=budget_callback,
+                                deadline_monotonic=deadline_monotonic,
+                            )
+                        except CloudAudioAsrError as exc:
+                            # Ретраи внутри _call_model уже исчерпаны для ЭТОГО
+                            # чанка (или исчерпан бюджет). Уже потраченная
+                            # стоимость не должна пропасть молча (см.
+                            # CloudAudioAsrError.cost_usd).
+                            if cost_found:
+                                raise CloudAudioAsrError(
+                                    f"{exc} (уже потрачено ~{total_cost:.4f} USD; успешно "
+                                    f"распознано и сохранено частей: {chunk_cache.stored} из "
+                                    f"{len(parts)} - эта работа оплачена и не потеряна, но "
+                                    "текущий запуск придётся повторить)",
+                                    cost_usd=total_cost,
+                                ) from exc
+                            raise
+                        raw_responses.append(raw)
+                        if cost is not None:
+                            total_cost += cost
+                            cost_found = True
+                        if finish_reason(raw) == "length":
+                            # Ответ обрезан лимитом токенов: повтор заплатил бы за
+                            # тот же обрезанный результат, а принять неполный
+                            # транскрипт нельзя.
+                            raise CloudAudioAsrError(
+                                f"Ответ облачной ASR-модели для части {idx + 1} из {len(parts)} "
+                                f"обрезан лимитом max_tokens={self._max_output_tokens} "
+                                "(finish_reason=length); повтор не выполнялся, чтобы не платить "
+                                "за тот же результат. Увеличьте SYNC_CLOUD_ASR_MAX_TOKENS "
+                                "и запустите заново.",
+                                cost_usd=total_cost if cost_found else None,
+                            )
+                        try:
+                            transcript_text, legend_text = split_transcript_and_legend(content)
+                            part_segments, part_own_end = _parse_transcript_with_own_end(
+                                transcript_text, offset_sec=part_start
+                            )
+                            break
+                        except Exception as exc:
+                            if attempt < max_attempts:
+                                logger.warning(
+                                    "Облачный ASR: ответ части %d из %d не разобран "
+                                    "(попытка %d/%d): %s - повторяем только эту часть",
+                                    idx + 1,
+                                    len(parts),
+                                    attempt,
+                                    max_attempts,
+                                    exc,
+                                )
+                                continue
+                            kind = (
+                                "пустой ответ"
+                                if not content.strip() or content.strip() == "None"
+                                else f"текст без разметки таймкодов, {len(content)} симв."
+                            )
+                            # Запрос уже оплачен: стоимость и сохранённые части
+                            # не должны пропасть вместе с исключением парсера
+                            # (вызывающий код ловит только CloudAudioAsrError).
+                            raise CloudAudioAsrError(
+                                f"Не удалось разобрать ответ облачной ASR-модели для части "
+                                f"{idx + 1} из {len(parts)} после {attempt} попыток "
+                                f"(тип ответа: {kind}): {exc}. Эта часть не распознана; "
+                                f"успешно распознано и сохранено в кэше частей: "
+                                f"{chunk_cache.stored} из {len(parts)}, при повторном запуске "
+                                "они не будут запрошены заново"
+                                + (f" (уже потрачено ~{total_cost:.4f} USD)" if cost_found else ""),
+                                cost_usd=total_cost if cost_found else None,
+                            ) from exc
+                    chunk_cache.store(idx, part_start, part_end, prompt, content)
+                # Дыры только запоминаем: повторы делаются вторым проходом,
+                # после всех основных частей, — иначе повтор дыры съел бы
+                # бюджет, зарезервированный под ещё не распознанные части.
+                part_holes = find_coverage_holes(
+                    part_segments,
+                    part_own_end,
+                    part_start,
+                    part_end,
+                    covered_until=None if idx == 0 else idx * chunk_len,
+                )
+                holes_detected += sum(len(split_hole(h, hole_split_sec)) for h in part_holes)
                 if part_segments:
-                    part_segments[-1] = replace(part_segments[-1], end=part_end)
-                    # Конец принудительно дотянут до технической границы
-                    # части — это уже не «свой» конец от модели.
-                    part_own_end[-1] = False
+                    last = part_segments[-1]
+                    last_own_end_ok = (
+                        bool(part_own_end)
+                        and part_own_end[-1]
+                        and last.end > last.start
+                        and last.end <= part_end
+                    )
+                    if not last_own_end_ok:
+                        # Модель не дала валидного конца последней реплики —
+                        # тянем её до технической границы части; это уже не
+                        # «свой» конец от модели.
+                        part_segments[-1] = replace(last, end=part_end)
+                        part_own_end[-1] = False
+                    # Валидный явный конец (например 45–50 с в части до 60 с)
+                    # сохраняем: иначе слова интерполируются по тишине. Хвост
+                    # после него уже учтён как дыра в find_coverage_holes выше.
 
                 boundary = None if idx == 0 else idx * chunk_len
                 to_add, own_end_to_add, next_speaker_number, label_map = _stitch_chunk(
@@ -1383,6 +2463,9 @@ class CloudAudioAsrAdapter:
                 )
                 accumulated.extend(to_add)
                 accumulated_own_end.extend(own_end_to_add)
+                for hole in part_holes:
+                    for piece in split_hole(hole, hole_split_sec):
+                        pending_holes.append((piece, part_start, part_end, prompt, label_map))
 
                 # Переводим легенду этой части (локальные метки) в сквозные
                 # метки через label_map и запоминаем первое известное описание
@@ -1402,6 +2485,85 @@ class CloudAudioAsrAdapter:
                             duration_sec=duration_sec or None,
                         )
                     )
+
+            # Второй проход: повторно распознаём дыры на остаток бюджета.
+            retries = _resolve_hole_retries()
+            if retries > 0:
+                # Тишина и музыка не должны стоить денег: до платного повтора
+                # дыры проверяются VAD (без облака), см. local_hole_repair.
+                (
+                    pending_holes,
+                    vad_silent,
+                    holes_skipped_silent,
+                    hole_vad_report,
+                ) = await self._prefilter_holes_by_vad(
+                    audio_path,
+                    pending_holes,
+                    duration_sec=duration_sec,
+                    cancel=cancel,
+                    deadline_monotonic=deadline_monotonic,
+                    on_progress=on_progress,
+                )
+            for hole, hole_part_start, hole_part_end, hole_prompt, hole_labels in pending_holes:
+                if retries <= 0:
+                    unrecovered.append(hole)
+                    continue
+                (
+                    accumulated,
+                    accumulated_own_end,
+                    repair_cost,
+                    repair_raws,
+                    repaired,
+                    budget_exhausted,
+                ) = await self._repair_hole(
+                    client,
+                    audio_path,
+                    hole,
+                    accumulated,
+                    accumulated_own_end,
+                    part_start=hole_part_start,
+                    part_end=hole_part_end,
+                    prompt=hole_prompt,
+                    cancel=cancel,
+                    budget=budget,
+                    budget_callback=budget_callback,
+                    deadline_monotonic=deadline_monotonic,
+                    retries=retries,
+                    label_map=hole_labels,
+                )
+                raw_responses.extend(repair_raws)
+                if repair_cost is not None:
+                    total_cost += repair_cost
+                    cost_found = True
+                if repaired:
+                    holes_repaired += 1
+                else:
+                    unrecovered.append(hole)
+                if budget_exhausted:
+                    # Остальные дыры не чиним: каждая попытка упрётся в тот же лимит.
+                    retries = 0
+
+            # Третий проход: оставшиеся дыры проверяем VAD и чиним локальным
+            # Whisper (см. local_hole_repair). Облачные деньги не тратятся.
+            (
+                accumulated,
+                accumulated_own_end,
+                unrecovered,
+                local_repaired,
+                local_silent,
+                local_report,
+            ) = await self._repair_unrecovered_locally(
+                audio_path,
+                accumulated,
+                accumulated_own_end,
+                unrecovered,
+                language=language or self.language,
+                duration_sec=duration_sec,
+                cancel=cancel,
+                deadline_monotonic=deadline_monotonic,
+                on_progress=on_progress,
+            )
+            silent = vad_silent + local_silent
         finally:
             if own_client:
                 await client.aclose()
@@ -1409,34 +2571,7 @@ class CloudAudioAsrAdapter:
         if cancel is not None and cancel.is_set():
             raise asyncio.CancelledError("Распознавание отменено пользователем")
 
-        # Сортируем сегменты и их флаги «свой конец» синхронно (zip
-        # сохраняет пары, сортировка — только по времени начала сегмента).
-        paired = sorted(zip(accumulated, accumulated_own_end), key=lambda item: item[0].start)
-        final_segments: list[AsrSegment] = []
-        for i, (seg, own_end_flag) in enumerate(paired):
-            next_start = paired[i + 1][0].start if i + 1 < len(paired) else None
-            # Итоговый сосед по времени (после сшивки частей и отбрасывания
-            # дублей на стыке) может отличаться от того, что было видно на
-            # момент разбора одной части — поэтому санитарная проверка
-            # своего конца повторяется здесь же, ещё раз (см. _resolve_end):
-            # если модель дала конец, но он всё же вылез за пределы
-            # итогового соседа больше чем на допуск — тихо откатываемся к
-            # прежней логике вместо того, чтобы выдать заведомо неверную
-            # границу.
-            is_own_end = (
-                own_end_flag
-                and seg.end > seg.start
-                and (next_start is None or seg.end <= next_start + _END_OVERSHOOT_TOLERANCE_SEC)
-            )
-            if is_own_end:
-                end = min(seg.end, next_start) if next_start is not None else seg.end
-            elif next_start is not None:
-                end = next_start
-            else:
-                end = max(seg.start, duration_sec or seg.end)
-            # `has_explicit_end` доносит признак «это настоящая граница от
-            # модели» до вызывающего кода — см. AsrSegment.has_explicit_end.
-            final_segments.append(replace(seg, end=end, has_explicit_end=is_own_end))
+        final_segments = _finalize_segment_ends(accumulated, accumulated_own_end, duration_sec)
 
         final_segments, timestamp_scale = _rescale_stretched_timestamps(
             final_segments, duration_sec
@@ -1451,6 +2586,22 @@ class CloudAudioAsrAdapter:
         )
 
         word_count = sum(len(seg.text.split()) for seg in final_segments)
+        coverage = _build_coverage_report(
+            final_segments,
+            unrecovered,
+            holes_detected=holes_detected,
+            holes_repaired=holes_repaired,
+            word_count=word_count,
+            duration_sec=duration_sec,
+            local_repaired=local_repaired,
+            silent=silent,
+            local_repair=local_report,
+            holes_skipped_silent=holes_skipped_silent,
+            hole_vad=hole_vad_report,
+        )
+
+        # Полный успех: сохранённые ответы частей больше не нужны.
+        chunk_cache.clear()
 
         return AsrRunResult(
             words=[],
@@ -1469,6 +2620,7 @@ class CloudAudioAsrAdapter:
                 "base_url": self._base_url,
                 "speaker_descriptions": speaker_descriptions,
                 "timestamp_scale": timestamp_scale,
+                "coverage": coverage,
             },
             word_count=word_count,
             speakers=speakers,
@@ -1481,6 +2633,22 @@ class CloudAudioAsrAdapter:
 # ---------------------------------------------------------------------------
 
 
+def _segment_to_dict(seg: AsrSegment) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "text": seg.text,
+        "start": seg.start,
+        "end": seg.end,
+        "speaker": seg.speaker,
+        "has_explicit_end": seg.has_explicit_end,
+    }
+    if seg.timestamp_source:
+        # Вставка локального ремонта дыры: реальные пословные таймкоды
+        # (см. sync_transcript._segment_words — явные words не интерполируются).
+        item["timestamp_source"] = seg.timestamp_source
+        item["words"] = [{"word": w.word, "start": w.start, "end": w.end} for w in seg.words]
+    return item
+
+
 def transcribe_cloud(
     audio_path: Path,
     *,
@@ -1490,6 +2658,14 @@ def transcribe_cloud(
     api_key: str | None = None,
     chunk_minutes: float | None = None,
     overlap_sec: float | None = None,
+    cancel: asyncio.Event | None = None,
+    max_cost_usd: Decimal | str | float | None = None,
+    usd_per_minute_estimate: Decimal | str | float | None = None,
+    initial_cost_usd: Decimal | str | float | None = None,
+    timeout_sec: float | None = None,
+    budget_callback: Callable[[dict[str, float]], None] | None = None,
+    duration_sec: float | None = None,
+    chunk_cache_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Синхронный публичный вход в облачный ASR-адаптер (этап 1: только сам
     адаптер, без интеграции в whisper_runner/UI — см. docstring модуля).
@@ -1499,28 +2675,59 @@ def transcribe_cloud(
     который уже умеет разбирать `src/stage2/sync_transcript.ingest_word_index`
     (линейная интерполяция слов внутри сегмента по его границам).
     """
+    settings = dict(os.environ)
+    if max_cost_usd is not None:
+        settings["ROUGH_CUT_MAX_USD_PER_JOB"] = str(max_cost_usd)
+    if usd_per_minute_estimate is not None:
+        settings["ROUGH_CUT_CLOUD_ASR_USD_PER_MINUTE_ESTIMATE"] = str(usd_per_minute_estimate)
+    guard = CostGuardConfig.from_environ(settings)
+    budget = CostBudget(
+        guard.max_usd_per_job,
+        guard.cloud_asr_usd_per_minute,
+        Decimal(str(initial_cost_usd if initial_cost_usd is not None else "0")),
+    )
+    if timeout_sec is not None:
+        timeout_sec = float(timeout_sec)
+        if not math.isfinite(timeout_sec) or timeout_sec <= 0:
+            raise ValueError("timeout_sec must be a finite positive number")
+
     adapter = CloudAudioAsrAdapter(
         model=model or DEFAULT_MODEL,
         language=language,
         api_key=api_key,
-        chunk_minutes=chunk_minutes if chunk_minutes is not None else DEFAULT_CHUNK_MINUTES,
+        chunk_minutes=chunk_minutes,
         overlap_sec=overlap_sec,
+        timeout_sec=DEFAULT_TIMEOUT_SEC,
     )
-    result = asyncio.run(
-        adapter.transcribe_words(Path(audio_path), language=language, on_progress=progress_callback)
-    )
+    deadline_monotonic = time.monotonic() + timeout_sec if timeout_sec is not None else None
 
-    segments = [
-        {
-            "text": seg.text,
-            "start": seg.start,
-            "end": seg.end,
-            "speaker": seg.speaker,
-            "has_explicit_end": seg.has_explicit_end,
-        }
-        for seg in result.segments
-    ]
+    async def run() -> AsrRunResult:
+        if cancel is not None and cancel.is_set():
+            raise asyncio.CancelledError("Распознавание отменено пользователем")
+        return await asyncio.wait_for(
+            adapter.transcribe_words(
+                Path(audio_path),
+                language=language,
+                on_progress=progress_callback,
+                cancel=cancel,
+                budget=budget,
+                budget_callback=budget_callback,
+                deadline_monotonic=deadline_monotonic,
+                duration_sec=duration_sec,
+                chunk_cache_dir=chunk_cache_dir,
+            ),
+            timeout=timeout_sec,
+        )
 
+    try:
+        result = asyncio.run(run())
+    except BaseException as exc:
+        _attach_budget(exc, budget)
+        raise
+
+    segments = [_segment_to_dict(seg) for seg in result.segments]
+
+    snapshot = budget.snapshot()
     return {
         "segments": segments,
         "speakers": result.speakers,
@@ -1528,6 +2735,10 @@ def transcribe_cloud(
         "model": result.model,
         "backend": result.backend,
         "duration_sec": result.duration_sec,
-        "cost_usd": result.cost_usd,
+        "cost_usd": snapshot["spent_usd"],
+        "reserved_cost_usd": snapshot["reserved_usd"],
+        "cost_limit_usd": snapshot["limit_usd"],
+        "cost_pending": budget.has_pending_reservations,
         "base_url": str(result.params.get("base_url") or ""),
+        "coverage": result.params.get("coverage") or {},
     }

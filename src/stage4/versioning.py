@@ -16,9 +16,14 @@ from typing import Any, Callable
 import unicodedata
 
 from atomic_io import atomic_write_json
+from cost_budget import CostBudget
+from stage1.scenario_structure import normalize_timecode_value
 from stage4.revision_assets import (
     activation_intent_path,
+    clear_activation_intent,
     create_revision_asset_snapshots,
+    published_map_path,
+    recorded_map_problems,
     revision_speaker_alias_dir,
     restore_revision_assets,
     snapshot_revision_assets,
@@ -46,6 +51,7 @@ _CLASSIFICATION_FIELDS = (
     "proposed_memory_rule_id",
     "continuation_of_type",
 )
+_TIMECODE_FIELDS = ("timecode_start", "timecode_end")
 _DOWNSTREAM_FIELDS = (
     "type",
     "speaker",
@@ -129,15 +135,31 @@ def _block_uid(block: dict[str, Any]) -> str:
     return str(block.get("uid") or block.get("block_uid") or "").strip()
 
 
+def _normalized_fragments(value: Any) -> list[Any]:
+    """Fragments with timecodes in their stored form (``01.02.03`` -> ``01:02:03``)."""
+    fragments = deepcopy(value) if isinstance(value, list) else []
+    for fragment in fragments:
+        if isinstance(fragment, dict):
+            for key in _TIMECODE_FIELDS:
+                if key in fragment:
+                    fragment[key] = normalize_timecode_value(fragment[key])
+    return fragments
+
+
 def _downstream_changes(old: dict[str, Any], new: dict[str, Any]) -> list[str]:
     changed = []
+    old_value: str | list[Any]
+    new_value: str | list[Any]
     for field in _DOWNSTREAM_FIELDS:
         if field == "sync_fragments":
-            old_value = old.get(field) if isinstance(old.get(field), list) else []
-            new_value = new.get(field) if isinstance(new.get(field), list) else []
+            old_value = _normalized_fragments(old.get(field))
+            new_value = _normalized_fragments(new.get(field))
         elif field == "speaker":
             old_value = _speaker(old)
             new_value = _speaker(new)
+        elif field in _TIMECODE_FIELDS:
+            old_value = normalize_timecode_value(old.get(field))
+            new_value = normalize_timecode_value(new.get(field))
         else:
             old_value = str(old.get(field) or "")
             new_value = str(new.get(field) or "")
@@ -170,7 +192,13 @@ def _restore_exact_auto_classifications(old_blocks: list[dict], new_blocks: list
             continue
         for field in inherited_fields:
             if field in old:
-                new[field] = deepcopy(old[field])
+                # Never bring back an older spelling over the normalized one.
+                if field == "sync_fragments":
+                    new[field] = _normalized_fragments(old[field])
+                elif field in _TIMECODE_FIELDS:
+                    new[field] = normalize_timecode_value(old[field])
+                else:
+                    new[field] = deepcopy(old[field])
 
 
 def _paths(project_paths: dict[str, Path]) -> dict[str, Path]:
@@ -226,6 +254,18 @@ def _asset_projection_mismatches(project_paths: dict[str, Path], active_id: str)
     prepared_id = str(prepared.get("scenario_revision_id") or "")
     if prepared_id and prepared_id != active_id:
         mismatches.append("prepared")
+
+    # Recorded voiceover is checked by its own kind: the published map must belong to the
+    # active revision and its recording files must be intact (no zkN aliases involved).
+    try:
+        published = _read_json(published_map_path(project_paths))
+    except (OSError, ValueError):
+        published = {}
+    if published:
+        if str(published.get("scenario_revision_id") or "") != active_id:
+            mismatches.append("recorded_voiceover")
+        else:
+            mismatches.extend(recorded_map_problems(project_paths, published))
 
     try:
         manifest = _read_json(project_paths["active_voiceover_manifest"])
@@ -286,7 +326,8 @@ def recover_interrupted_activation(project_paths: dict[str, Path]) -> dict[str, 
     attempt started committing) finishes exactly what was interrupted,
     including the projections ``restore_revision_assets`` itself does not
     own (``scenario_normalized.json``, ``sync_matches.json``, the timeline
-    and ``active_revision.json``).
+    and ``active_revision.json``).  ``activate_revision`` closes the journal
+    only after ``active_revision.json`` is written.
 
     Returns ``None`` when there is nothing to recover. Otherwise returns a
     result describing the outcome and never raises: read-only integrity
@@ -746,16 +787,19 @@ def repair_active_revision_metadata(
 
 
 def _inherit_blocks(old_blocks: list[dict], new_blocks: list[dict], diff: dict[str, Any]) -> None:
+    uid_map: dict[str, str] = {}
     for change in diff["changes"]:
         if change["old_index"] is None or change["new_index"] is None:
             continue
         old = old_blocks[change["old_index"]]
         new = new_blocks[change["new_index"]]
         import_uid = _block_uid(new)
-        new["uid"] = _block_uid(old)
+        inherited_uid = _block_uid(old)
+        uid_map[import_uid] = inherited_uid
+        new["uid"] = inherited_uid
         new["versioning"] = {
             "import_uid": import_uid,
-            "parent_block_uid": _block_uid(old),
+            "parent_block_uid": inherited_uid,
             "change_status": change["status"],
         }
         if change["status"] not in {"type_changed", "speaker_changed"} and (
@@ -767,6 +811,11 @@ def _inherit_blocks(old_blocks: list[dict], new_blocks: list[dict], diff: dict[s
                     new[field] = old[field]
             if change["text_similarity"] != 1.0 and new.get("type") == "voiceover":
                 new["text_for_tts"] = new.get("normalized_text", "")
+    for block in new_blocks:
+        for field in ("scene_uid", "absorbed_by_uid"):
+            referenced_uid = str(block.get(field) or "")
+            if referenced_uid in uid_map:
+                block[field] = uid_map[referenced_uid]
     for change in diff["changes"]:
         if change["status"] != "added" or change["new_index"] is None:
             continue
@@ -810,9 +859,9 @@ def _execution_plan(
         status = change["status"]
         if status in reusable:
             reuse_uids.append(_block_uid(block))
-            reuse_tts += int(block.get("type") == "voiceover")
+            reuse_tts += int(block.get("type") == "voiceover" and not block.get("absorbed_by_uid"))
             reuse_matches += int(block.get("type") == "sync")
-        elif block.get("type") == "voiceover":
+        elif block.get("type") == "voiceover" and not block.get("absorbed_by_uid"):
             new_tts += 1
         elif block.get("type") == "sync":
             rematch += 1
@@ -847,6 +896,7 @@ def import_revision(
     use_llm: bool = False,
     hint: str = "",
     usage_callback: Callable[[dict[str, Any]], None] | None = None,
+    budget: CostBudget | None = None,
 ) -> dict[str, Any]:
     baseline = ensure_baseline(project, project_paths)
     integrity = inspect_revision_state(project_paths)
@@ -900,6 +950,7 @@ def import_revision(
         use_llm=use_llm,
         hint=hint,
         usage_callback=usage_callback,
+        **({"budget": budget} if budget is not None else {}),
     )
     parent_normalized = _read_json(storage["scenarios"] / str(parent["normalized_snapshot"]))
     old_blocks = list(parent_normalized.get("blocks", []))
@@ -1015,6 +1066,27 @@ def _activation_matches(
     return result, kept
 
 
+def _restored_confirmation_warnings(normalized: dict[str, Any]) -> list[str]:
+    """Warn when a restored ``confirmed`` revision fails today's confirmation checks.
+
+    Restoring copies the confirmed status without re-running the validator, so
+    revisions confirmed under older, weaker checks are grandfathered.  The status
+    is kept (not silently downgraded); the failing codes are surfaced instead.
+    """
+    if normalized.get("status") != "confirmed":
+        return []
+    from stage1.normalizer import validate_for_confirmation_detailed
+
+    try:
+        issues = validate_for_confirmation_detailed(normalized)
+    except (ValueError, TypeError, KeyError):
+        return []
+    codes = sorted({i["code"] for i in issues if i["severity"] == "error"})
+    if not codes:
+        return []
+    return [f"restored confirmed revision fails current checks: {', '.join(codes)}"]
+
+
 @_locked_project_paths(1)
 def activate_revision(
     revision_id: str,
@@ -1042,7 +1114,12 @@ def activate_revision(
         active_id = str(_read_json(active_path).get("revision_id") or "")
         working = _read_json(project_paths["normalized"])
         working_id = str(working.get("scenario_revision_id") or "")
-        if active_id and working_id != active_id:
+        # A resumed activation legitimately finds the working projection
+        # already moved to the incoming revision (crash after the
+        # normalization write but before the active pointer write), or not
+        # yet written at all. Any third revision is still a conflict.
+        allowed_working = {active_id, revision_id, ""} if _resume else {active_id}
+        if active_id and working_id not in allowed_working:
             raise RevisionStateConflictError(
                 "active revision does not match the working scenario; "
                 "repair or reconcile the project before switching revisions"
@@ -1062,6 +1139,11 @@ def activate_revision(
     source_snapshot = storage["scenarios"] / str(manifest.get("source_snapshot") or "")
     normalized["source"] = str(source_snapshot.resolve())
     validate_revision_assets(revision_id, manifest, normalized, project_paths)
+    restore_warnings = _restored_confirmation_warnings(normalized)
+    if restore_warnings:
+        normalized["warnings"] = list(
+            dict.fromkeys([*normalized.get("warnings", []), *restore_warnings])
+        )
 
     # Validate the remaining projections before snapshotting or changing any
     # outgoing state.  After this point activation only performs staged/atomic
@@ -1089,7 +1171,9 @@ def activate_revision(
         if active_id and active_id != revision_id:
             snapshot_revision_assets(active_id, project_paths)
             manifest = _read_json(manifest_path)
-    restore_revision_assets(revision_id, manifest, normalized, project_paths)
+    # The intent journal stays on disk until the very last write below
+    # (active_revision.json): recovery resumes from every crash point before.
+    restore_revision_assets(revision_id, manifest, normalized, project_paths, keep_intent=True)
     atomic_write_json(project_paths["normalized"], normalized)
     atomic_write_json(project_paths["sync_matches"], matches)
     if manifest.get("timeline_snapshot"):
@@ -1116,7 +1200,11 @@ def activate_revision(
         project_paths["work"] / "active_revision.json",
         {"revision_id": revision_id, "activated_at": _utcnow()},
     )
-    return {"revision": manifest, "reused_sync_matches": len(kept)}
+    clear_activation_intent(project_paths)
+    result: dict[str, Any] = {"revision": manifest, "reused_sync_matches": len(kept)}
+    if restore_warnings:
+        result["warnings"] = restore_warnings
+    return result
 
 
 @_locked_project_paths(1)

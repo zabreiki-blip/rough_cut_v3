@@ -27,10 +27,12 @@ def project_paths(project: str, projects_dir: Path) -> dict[str, Path]:
         "inbox": inbox,
         "inbox_scenarios": inbox / "Сценарии",
         "inbox_reviews": inbox / "Просмотровки",
+        "inbox_voiceover": inbox / "Закадр",
         "input": root / "input",
         "work": work,
         "speaker": root / "speaker",
         "voiceover_assets": root / "speaker" / "assets",
+        "voiceover_recordings": root / "speaker" / "recordings",
         "media": media,
         "media_reviews": media / "reviews",
         "media_archive": media / "archive",
@@ -57,9 +59,15 @@ def project_paths(project: str, projects_dir: Path) -> dict[str, Path]:
         "tts_job_status": work / "tts_job_status.json",
         "openrouter_usage": work / "openrouter_usage.json",
         "active_voiceover_manifest": work / "voiceover_manifest.json",
+        "recorded_voiceover": work / "recorded_voiceover.json",
+        "recorded_voiceover_asr": work / "recorded_voiceover_asr",
+        "recorded_voiceover_published": work / "recorded_voiceover_published.json",
+        "recorded_voiceover_publish_intent": work / "recorded_voiceover_publish_intent.json",
+        "recorded_voiceover_job_status": work / "recorded_voiceover_job_status.json",
         "sync_audio": work / "sync_audio",
         "sync_transcripts": work / "transcripts",
         "timeline": work / "full_timeline.json",
+        "builds": work / "builds",
     }
 
 
@@ -68,6 +76,7 @@ def ensure_project(project: str, projects_dir: Path) -> dict[str, Path]:
     directory_keys = (
         "inbox_scenarios",
         "inbox_reviews",
+        "inbox_voiceover",
         "input",
         "work",
         "speaker",

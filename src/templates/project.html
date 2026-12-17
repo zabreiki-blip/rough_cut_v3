@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{{ defaults.project }} - Stage 1</title>
+  <title>{{ defaults.project }} — монтаж для Premiere</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='stage1.css') }}">
 </head>
 <body>
@@ -32,7 +32,7 @@
         <span class="openrouter-usage-total">OpenRouter: $0.0000</span>
         <span class="openrouter-usage-pending" hidden></span>
       </span>
-      <span class="version">Stage 1</span>
+      <span class="version">Сценарий → Premiere</span>
     </div>
   </aside>
 
@@ -40,23 +40,34 @@
     <header class="topbar">
       <div class="topbar-left">
         <h1>{{ defaults.project }}</h1>
-        <p class="topbar-sub">Нормализация сценария, озвучка и сборка</p>
+        <p class="topbar-sub">Сценарий + записи → черновой монтаж для Premiere</p>
       </div>
       <button id="btn_refresh" class="btn-icon" title="Обновить статус">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
       </button>
     </header>
 
+    <section class="project-next panel" aria-label="Следующий шаг">
+      <div><strong>Следующий шаг</strong><p id="project_next_text" role="status" aria-live="polite">Выберите сценарий и нажмите «Нормализовать».</p></div>
+      <button id="project_next_action" class="btn btn-primary" type="button">Выбрать сценарий</button>
+    </section>
+    <p id="readiness_capabilities" class="readiness-capabilities" role="status">Проверяем доступные возможности…</p>
+    <p id="readiness_selection_warning" class="readiness-selection-warning" role="status" hidden></p>
     <details id="readiness_panel" class="panel readiness-panel" data-state="ok">
       <summary class="readiness-summary">
         <span class="readiness-summary-arrow" aria-hidden="true"></span>
-        <span class="readiness-summary-title">Готовность окружения</span>
+        <span class="readiness-summary-title">Возможности и диагностика</span>
         <span id="readiness_summary_badge" class="status-badge" data-state="empty">проверка…</span>
       </summary>
       <ul id="readiness_list" class="readiness-list">
         <li class="empty-state compact">Проверяем ffmpeg, Whisper, TTS и ключи…</li>
       </ul>
     </details>
+
+    <section id="rv_global_status" class="rv-global-status" hidden aria-label="Состояние записи диктора">
+      <p id="rv_global_status_text" role="status" aria-live="polite" aria-atomic="true"></p>
+      <button id="btn_rv_global_open" class="btn btn-sm" type="button">Открыть запись</button>
+    </section>
 
     <nav class="workspace-tabs" aria-label="Этапы проекта">
       <button class="workspace-tab" data-tab="versions" type="button">Редакции</button>
@@ -173,6 +184,7 @@
         </div>
         <div class="normalization-actions">
           <button id="btn_normalize" class="btn btn-primary" type="button">Нормализовать</button>
+          <button id="btn_normalization_history" class="btn" type="button">История разбора</button>
           <button id="btn_reset_normalization" class="btn" type="button" disabled>Очистить разметку</button>
           <button id="btn_save_normalization" class="btn" type="button" disabled>Сохранить черновик</button>
           <button id="btn_confirm_normalization" class="btn btn-accent" type="button" disabled>Подтвердить сценарий</button>
@@ -182,14 +194,20 @@
       <div class="normalization-inputs panel">
         <label class="field">
           <span>Исходный сценарий</span>
-          <input id="normalization_input_path" type="text" value="{{ defaults.input_path }}">
+          <select id="normalization_scenario_select"><option value="">Поиск сценариев…</option></select>
         </label>
+        <button id="btn_refresh_scenarios" class="btn" type="button">Обновить список</button>
+        <p id="normalization_scenario_summary" class="section-copy" role="status" aria-live="polite">Положите сценарий в ЗАГРУЗИТЬ/Сценарии. Файлы из прежней папки input/ тоже доступны.</p>
+        <details><summary>Расширенные настройки: ручной путь</summary>
+          <label class="field"><span>Путь к сценарию</span><input id="normalization_input_path" type="text" value=""></label>
+        </details>
+        <details class="normalization-options"><summary>Подсказки и облачный разбор (необязательно)</summary>
         <label class="field normalization-hint-field">
           <span>Подсказка об обозначениях автора (необязательно)</span>
           <textarea id="normalization_hint" rows="2" placeholder="Например: «Голос диктора» — закадр, «ИНТ» — синхрон"></textarea>
         </label>
         <label class="toggle normalization-llm-toggle">
-          <input id="normalization_use_llm" type="checkbox" checked>
+          <input id="normalization_use_llm" type="checkbox">
           <span class="toggle-slider"></span>
           <span>Распознавать нестандартные обозначения с LLM</span>
         </label>
@@ -200,6 +218,8 @@
             <option value="standard">Стандарт</option>
           </select>
         </label>
+        <p class="section-copy">Обычная разметка работает локально. Для LLM нужен настроенный OpenRouter; связь проверяется при запросе.</p>
+        </details>
       </div>
 
       <div id="normalization_summary" class="normalization-summary" aria-live="polite">
@@ -211,11 +231,20 @@
       </div>
 
       <div id="normalization_warnings" class="normalization-warnings" hidden></div>
+      <div id="normalization_confirm_summary" class="normalization-confirm-summary" aria-live="polite" hidden></div>
+      <div id="normalization_history_panel" class="normalization-history panel" hidden>
+        <div class="panel-heading">
+          <div><h2>История разбора</h2><p class="section-copy">Прежние версии появляются при повторном разборе и откате. «Сравнить» показывает отличия от текущего черновика.</p></div>
+          <button id="btn_normalization_history_close" class="btn btn-sm" type="button">Закрыть</button>
+        </div>
+        <div id="normalization_history_list" class="normalization-history-list" aria-live="polite"></div>
+        <div id="normalization_history_diff" class="normalization-history-diff" aria-live="polite" hidden></div>
+      </div>
 
       <div class="normalization-review-nav panel" aria-label="Навигация по проблемным блокам">
-        <button id="btn_norm_issue_prev" class="btn btn-sm" type="button">← Предыдущая проблема</button>
-        <strong id="norm_issue_position">Проблем нет</strong>
-        <button id="btn_norm_issue_next" class="btn btn-sm" type="button">Следующая проблема →</button>
+        <button id="btn_norm_issue_prev" class="btn btn-sm" type="button">← Предыдущий блок</button>
+        <strong id="norm_issue_position">Нет блоков для проверки</strong>
+        <button id="btn_norm_issue_next" class="btn btn-sm" type="button">Следующий блок →</button>
         <button id="btn_norm_issue_filter" class="btn btn-sm" type="button" aria-pressed="false">Показать только требующие проверки</button>
       </div>
 
@@ -224,6 +253,11 @@
           <div class="panel-heading">
             <div><h2>Блоки сценария</h2><p class="section-copy">Тип, текст и TTS можно исправить перед подтверждением.</p></div>
             <button id="btn_add_normalization_block" class="btn btn-sm" type="button" disabled>+ Добавить блок</button>
+          </div>
+          <div id="normalization_group_bar" class="normalization-group-bar">
+            <span>Выбрано блоков: <strong id="norm_selected_count">0</strong></span>
+            <button id="btn_norm_group_review" class="btn btn-sm" type="button" disabled title="Только для отмеченных блоков с известным типом">Пометить предупреждения проверенными</button>
+            <button id="btn_norm_group_clear" class="btn btn-sm" type="button" disabled>Снять выбор</button>
           </div>
           <div id="normalization_empty" class="empty-state">Выберите сценарий и нажмите «Нормализовать».</div>
           <div id="normalization_blocks" class="normalization-blocks"></div>
@@ -264,6 +298,41 @@
 
     <section id="tab_voiceover" class="workspace-panel" data-tab-panel="voiceover" hidden>
 
+    <div class="voice-mode-switch" role="group" aria-label="Источник озвучки">
+      <button id="voice_mode_tts" class="btn btn-sm active" type="button" aria-pressed="true">Синтез</button>
+      <button id="voice_mode_recorded" class="btn btn-sm" type="button" aria-pressed="false">Готовая запись</button>
+    </div>
+
+    <section id="recorded_panel" class="panel recorded-panel" hidden>
+      <h2>Готовая запись диктора</h2>
+      <p class="muted">Один общий файл записи сопоставляется со сценарием: у каждого закадрового блока появляется диапазон in/out. Файл можно положить в <code>ЗАГРУЗИТЬ/Закадр</code> или загрузить здесь.</p>
+      <div id="rv_notice" class="rv-notice" role="status" hidden></div>
+      <div class="rv-toolbar">
+        <input id="rv_file" type="file" accept=".wav,.mp3,audio/wav,audio/mpeg">
+        <button id="btn_rv_upload" class="btn btn-sm" type="button">Загрузить файл</button>
+        <button id="btn_rv_scan" class="btn btn-sm" type="button">Проверить ЗАГРУЗИТЬ/Закадр</button>
+        <button id="btn_rv_align" class="btn btn-sm btn-primary" type="button" disabled>Сопоставить со сценарием</button>
+        <button id="btn_rv_confirm_all" class="btn btn-sm" type="button" disabled>Подтвердить все</button>
+        <button id="btn_rv_cancel" class="btn btn-sm" type="button" hidden>Остановить</button>
+      </div>
+      <p class="rv-line"><span id="rv_recordings">Файл записи не выбран.</span> Задача: <strong id="rv_job_status" data-state="idle">задача не запускалась</strong></p>
+      <div id="rv_message" class="rv-message" role="alert" hidden></div>
+      <audio id="rv_player" controls preload="metadata"></audio>
+      <div class="rv-table-wrap">
+        <table class="rv-table">
+          <thead><tr><th>№</th><th>Текст</th><th>in — out, с</th><th>Статус</th><th>Источник</th><th>Пометки</th><th>Действия</th></tr></thead>
+          <tbody id="rv_blocks"></tbody>
+        </table>
+      </div>
+      <div id="rv_loudness_warning" class="rv-warning" role="status" hidden></div>
+      <div class="rv-apply">
+        <button id="btn_rv_apply" class="btn btn-primary" type="button" disabled>Применить запись к редакции</button>
+        <small id="rv_apply_hint" class="muted"></small>
+      </div>
+    </section>
+
+    <div id="tts_mode_panel">
+
     <!-- Pipeline Steps -->
     <section class="pipeline">
       <div class="step" id="step_analyze" data-state="pending">
@@ -280,7 +349,7 @@
       <div class="step" id="step_tts" data-state="pending">
         <div class="step-num">2</div>
         <div class="step-body">
-          <strong>TTS</strong>
+          <strong>Озвучка</strong>
           <small>Блоки в WAV</small>
         </div>
         <div class="step-check">
@@ -291,8 +360,8 @@
       <div class="step" id="step_validate" data-state="pending">
         <div class="step-num">3</div>
         <div class="step-body">
-          <strong>Validate</strong>
-          <small>Проверка + manifest</small>
+          <strong>Проверка аудио</strong>
+          <small>Готовность файлов</small>
         </div>
         <div class="step-check">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg>
@@ -308,7 +377,7 @@
       </div>
       <div class="stat">
         <div class="stat-value" id="m_wav">0</div>
-        <div class="stat-label">WAV файлов</div>
+        <div class="stat-label">Блоков готово</div>
       </div>
       <div class="stat">
         <div class="stat-value stat-warn" id="m_missing">0</div>
@@ -333,10 +402,11 @@
 
         <div class="control-group">
           <label class="field">
-            <span>TTS Provider</span>
+            <span>Способ озвучки</span>
             <select id="provider">
-              <option value="microsoft/mai-voice-2" {% if defaults.provider == 'openrouter' and defaults.tts_model == 'microsoft/mai-voice-2' %}selected{% endif %}>OpenRouter · MAI-Voice-2</option>
-              <option value="google/gemini-3.1-flash-tts-preview" {% if defaults.provider == 'openrouter' and defaults.tts_model == 'google/gemini-3.1-flash-tts-preview' %}selected{% endif %}>OpenRouter · Gemini 3.1 Flash TTS</option>
+              {% for model in defaults.tts_models %}
+              <option value="{{ model.id }}" data-style="{{ model.style }}" {% if defaults.provider == 'openrouter' and defaults.tts_model == model.id %}selected{% endif %}>OpenRouter · {{ model.label }}</option>
+              {% endfor %}
               <option value="macos" {% if defaults.provider == 'macos' %}selected{% endif %}>macOS (say)</option>
             </select>
           </label>
@@ -352,11 +422,12 @@
         <label class="field tts-style-field" id="tts_style_field">
           <span>Интонация / стиль / формат ролика</span>
           <textarea id="tts_style" maxlength="1000" rows="3" placeholder="Например: детский развлекательный контент — живо, тепло, с улыбкой и короткими выразительными паузами"></textarea>
-          <small id="tts_style_hint">Для Gemini это режиссёрская инструкция; для MAI описание переводится в ближайший Azure-стиль.</small>
+          <small id="tts_style_hint">Стиль подачи зависит от выбранной модели.</small>
         </label>
 
+        <details class="advanced"><summary>Голос и пробный запуск</summary>
         <label class="field">
-          <span>Override voice (опционально)</span>
+          <span>Имя голоса (необязательно)</span>
           <input id="voice_name" type="text" placeholder="shimmer / onyx / Kore">
         </label>
 
@@ -373,10 +444,11 @@
           </label>
         </div>
 
+        </details>
         <div class="actions">
           <button id="btn_tts" class="btn btn-accent">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
-            TTS
+            Создать озвучку
           </button>
           <button id="btn_tts_cancel" class="btn btn-ghost" type="button" hidden>
             Остановить после текущего блока
@@ -386,9 +458,9 @@
           </button>
           <button id="btn_validate" class="btn">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg>
-            Validate
+            Проверить аудиофайлы
           </button>
-          <button id="btn_run_all" class="btn btn-ghost" title="Для подтверждённого сценария">TTS + Validate</button>
+          <button id="btn_run_all" class="btn btn-ghost" title="Для подтверждённого сценария">Создать и проверить</button>
         </div>
 
         <!-- Advanced Settings (collapsed) -->
@@ -435,7 +507,7 @@
 
       <!-- Status & Live -->
       <section class="panel status-panel">
-        <h2>Live TTS</h2>
+        <h2>Прогресс озвучки</h2>
 
         <div class="live-status">
           <span class="live-pill" id="live_job_status" data-state="idle">idle</span>
@@ -469,13 +541,16 @@
         </div>
 
         <p id="live_error" class="live-error">&mdash;</p>
+        <p id="live_style_warning" class="live-warning" role="status" hidden></p>
 
+        <details class="advanced"><summary>Технические сведения об озвучке</summary>
         <div class="flags">
           <div class="flag"><span>LLM</span><strong id="f_llm">no</strong></div>
           <div class="flag"><span>Маркеры</span><strong id="f_manual">no</strong></div>
           <div class="flag"><span>Manifest</span><strong id="f_manifest">missing</strong></div>
         </div>
 
+        </details>
         <!-- Speaker files -->
         <div class="speaker-section">
           <div class="speaker-head">
@@ -485,6 +560,7 @@
           <div id="speaker_items" class="speaker-grid"></div>
         </div>
       </section>
+    </div>
     </div>
     </section>
 
@@ -498,7 +574,7 @@
           <div class="stage3-media-heading">
             <div>
               <h3 id="stage3_media_title">Просмотровки</h3>
-              <p class="section-copy">Отрендеренные таймлайны берутся из папки проекта автоматически. Сканирование и подготовка выполняются в Docker — Premiere на этом этапе не нужен.</p>
+              <p class="section-copy">Отрендеренные таймлайны берутся из папки проекта автоматически. Сканирование и подготовка выполняются приложением — Premiere на этом этапе не нужен. Импортируйте готовый XML в Premiere.</p>
             </div>
             <span id="stage3_media_status" class="live-pill" data-state="idle" aria-live="polite">не сканировалось</span>
           </div>
@@ -510,7 +586,7 @@
             </div>
             <button id="btn_stage3_media_scan" class="btn btn-accent" type="button">Обновить просмотровки</button>
           </div>
-          <p class="stage3-media-hint">Папка определяется автоматически. Найденные видео сразу регистрируются как источники Whisper; отдельный экспорт звука из Premiere не нужен.</p>
+          <p class="stage3-media-hint">Папка определяется автоматически. Найденные видео доступны для распознавания реплик; отдельный экспорт звука из Premiere не нужен.</p>
 
           <div class="stage3-media-summary">
             <span>Найдено файлов: <strong id="stage3_media_count">0</strong></span>
@@ -529,10 +605,17 @@
               <span>Осталось примерно: <strong id="stage3_job_eta">рассчитывается</strong></span>
             </div>
           </div>
+          <div class="stage3-readiness" aria-live="polite">
+            <p><strong>Задача:</strong> <span id="stage3_processing">проверяется…</span></p>
+            <p><strong>Последняя сборка:</strong> <span id="stage3_build">проверяется…</span></p>
+            <p><strong>Готовность монтажа:</strong> <span id="stage3_assembly">проверяется…</span></p>
+          </div>
+          <div id="stage3_blockers" class="stage3-blockers" hidden aria-live="polite"></div>
           <div id="stage3_media_list" class="stage3-media-list" aria-live="polite">
             <div class="empty-state compact">Просмотровки ещё не найдены.</div>
           </div>
 
+          <details class="advanced"><summary>Технические этапы обработки просмотровок</summary>
           <div class="stage3-flow" aria-label="Как просмотровки превращаются в таймлайн">
             <span>Просмотровка</span><b>→</b>
             <span>Звук ffmpeg</span><b>→</b>
@@ -541,6 +624,7 @@
             <span>RC_SRC_*</span><b>→</b>
             <span>ROUGH_CUT_*</span>
           </div>
+          </details>
           <div class="stage3-mapping-heading">
             <h4>Какая просмотровка используется</h4>
             <span>Сопоставление обновляется после сканирования.</span>
@@ -549,7 +633,7 @@
             <div class="empty-state compact">Соответствия ещё не рассчитаны.</div>
           </div>
 
-          <p class="stage3-media-hint" title="СНХ — синхрон, реплика героя из просмотровки">При Export XML найденные и сопоставленные просмотровки подставятся автоматически. Для остальных СНХ останутся плейсхолдеры.</p>
+          <p class="stage3-media-hint" title="СНХ — синхрон, реплика героя из просмотровки">При скачивании XML найденные и сопоставленные просмотровки подставятся автоматически. Для остальных СНХ останутся плейсхолдеры.</p>
         </section>
 
         <section class="sync-workspace" aria-labelledby="sync_workspace_title">
@@ -574,6 +658,10 @@
                   <option value="local" selected>Локально (бесплатно, медленно)</option>
                   <option value="cloud">Облако (быстро, ~2¢/час, платно)</option>
                 </select>
+              </label>
+              <label class="sync-audio-verify" title="Только для облачного движка: спорные и неточные совпадения вырезаются из записи и проверяются аудио-моделью">
+                <input type="checkbox" id="sync_audio_verify" checked disabled>
+                <span>Проверять спорные синхроны по звуку (~$0.0007 за фрагмент, лимит $0.50 за запуск)</span>
               </label>
               <label class="sync-timecode-mode">
                 <span>Модель Whisper (только локально)</span>
@@ -640,6 +728,26 @@
               <strong id="sync_count_unmatched">0</strong>
               <span>Не найдено</span>
             </div>
+            <div class="sync-stat" data-state="no-source"
+                 title="Для этого спикера ещё нет записи — реплика будет найдена после загрузки">
+              <strong id="sync_count_no_source">0</strong>
+              <span>Нет записи</span>
+            </div>
+            <div class="sync-stat" id="sync_stat_asr_failed" data-state="unmatched" hidden
+                 title="Распознавание записи спикера не удалось — повторите сопоставление">
+              <strong id="sync_count_asr_failed">0</strong>
+              <span>Сбой ASR</span>
+            </div>
+            <div class="sync-stat" id="sync_stat_no_speaker" data-state="no-source" hidden
+                 title="В реплике не указан спикер — записи не из чего выбирать">
+              <strong id="sync_count_no_speaker">0</strong>
+              <span>Нет спикера</span>
+            </div>
+            <div class="sync-stat" id="sync_stat_no_file" data-state="no-source" hidden
+                 title="Спикер указан, но файла записи для него нет">
+              <strong id="sync_count_no_file">0</strong>
+              <span>Нет файла</span>
+            </div>
           </div>
 
           <div class="sync-review">
@@ -659,13 +767,21 @@
         <div class="actions assembly-actions">
           <button id="btn_build_timeline" class="btn btn-primary" disabled>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="4" rx="1"/><rect x="3" y="10" width="11" height="4" rx="1"/><rect x="3" y="17" width="15" height="4" rx="1"/></svg>
-            Build Timeline
+            Собрать таймлайн
           </button>
+          <label class="stage3-mode-switch" for="stage3_prepare_mode" title="Черновик допускает заглушки; «Сборка без пропусков» не публикует XML, пока есть блокеры">
+            <span>Режим XML</span>
+            <select id="stage3_prepare_mode">
+              <option value="draft" selected>Черновик</option>
+              <option value="complete">Сборка без пропусков</option>
+            </select>
+          </label>
           <button id="btn_export_xml" class="btn btn-ghost" type="button" disabled title="Экспорт готового таймлайна в XML для Premiere">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            Export XML
+            Скачать XML для Premiere
           </button>
         </div>
+        <p id="premiere_import_help" class="premiere-import-help" role="status" tabindex="-1" hidden></p>
         <div id="timeline_stats" class="timeline-stats" style="display:none">
           <span title="ЗК — закадровый текст диктора">ЗК: <strong id="ts_zk">0</strong></span>
           <span>Спикеры: <strong id="ts_snh">0</strong></span>
@@ -675,7 +791,8 @@
     </section>
 
     <!-- Log -->
-    <section class="log-section">
+    <details class="log-section">
+      <summary>Технический журнал (этапы и причины ошибок)</summary>
       <div class="log-header">
         <h3>Лог</h3>
         <button id="btn_clear_log" class="btn-icon btn-sm" title="Очистить">
@@ -683,7 +800,7 @@
         </button>
       </div>
       <pre id="log_box"></pre>
-    </section>
+    </details>
   </main>
 
   <dialog id="confirm_dialog" class="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="confirm_dialog_title">
@@ -699,11 +816,17 @@
 
   <div id="toast-container"></div>
 
+  <div id="scroll_jump" class="scroll-jump" hidden>
+    <button id="btn_scroll_top" class="scroll-jump-btn" type="button" aria-label="Прокрутить страницу в начало" title="В начало" hidden><span aria-hidden="true">↑</span></button>
+    <button id="btn_scroll_bottom" class="scroll-jump-btn" type="button" aria-label="Прокрутить страницу в конец" title="В конец" hidden><span aria-hidden="true">↓</span></button>
+  </div>
+
   <script>
     window.__PROJECT_NAME__ = {{ defaults.project | tojson }};
     window.__STAGE1_DEFAULTS__ = {{ defaults | tojson }};
     window.__STAGE1_STATUS__ = {{ status | tojson }};
   </script>
   <script type="module" src="{{ url_for('static', filename='stage1.js') }}"></script>
+  <script type="module" src="{{ url_for('static', filename='scroll_jump.js') }}"></script>
 </body>
 </html>

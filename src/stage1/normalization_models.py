@@ -65,6 +65,14 @@ class NormalizedBlock:
     source: str = DecisionSource.UNKNOWN.value
     confidence: float = 0.0
     warnings: list[str] = field(default_factory=list)
+    # Exact warning strings explicitly cleared by a reviewer. Kept separately
+    # so a same-source re-run does not recreate already resolved warnings.
+    reviewed_warnings: list[str] = field(default_factory=list)
+    # Tracks reviewer edits to any editable block field without changing the
+    # classification source used by the learning pipeline.
+    manually_edited: bool = False
+    # Server-maintained field-level overrides for same-source regeneration.
+    manual_fields: list[str] = field(default_factory=list)
     memory_rule_id: int | None = None
     suggested_type: str = ""
     suggested_label: str = ""
@@ -81,6 +89,21 @@ class NormalizedBlock:
     proposed_source: str = ""
     proposed_memory_rule_id: int | None = None
     continuation_of_type: str = ""
+    absorbed_by_uid: str = ""
+    # ``Синх <Имя>`` on its own line: a speaker header that carries no quote.
+    # It only announces the interviewee for the next paragraph and must not
+    # become a timeline segment / search unit of its own.
+    label_only: bool = False
+    # ``ВЕДУЩИЙ № 3``: a host stand-up that carries no text -- only a number
+    # (``"№ 3"``) and maybe a remark (kept in ``source_description``).  It is a
+    # placeholder card on the timeline, never a quote to search for.  Older
+    # JSON without the key reads with the default.
+    host_standup: str = ""
+    # UID of the block that opened the LIFE/SYNC/HOST scene this block belongs
+    # to (dialogue replies, ``+`` splices, continuations).  Empty for the
+    # opening block itself and for blocks outside a scene.  Optional: older
+    # JSON without the key reads with the default.
+    scene_uid: str = ""
     # Stage 4 attaches the block's relationship to the previous scenario
     # revision here.  It must survive normalization model round-trips so the
     # timeline exporter can highlight changed clips in Premiere.

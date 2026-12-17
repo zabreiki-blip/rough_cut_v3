@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import heapq
+import os
 import re
 import unicodedata
+from bisect import bisect_left
 from collections import Counter
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from math import isfinite
+from pathlib import Path
 from typing import Any, Iterable
 
 from .sync_models import (
@@ -19,6 +24,8 @@ from .sync_models import (
     WordIndex,
     WordTimestamp,
 )
+from stage1.confirmation_checks import _SERVICE_WORDS
+
 from .text_normalization import fold_russian_text
 
 _TOKEN_RE = re.compile(r"[0-9A-Za-zА-Яа-яЁё]+")
@@ -153,6 +160,101 @@ def normalize_text(text: str) -> list[str]:
         for token in _TOKEN_RE.findall(unicodedata.normalize("NFKC", text).replace("ё", "е"))
         if (normalized := normalize_token(token))
     ]
+
+
+# Service labels that precede a speaker name in a scenario or source label
+# ("СИНХ Максимова", "СНХ", "sync"); they are never part of a person's name.
+_SPEAKER_LABEL_WORDS = frozenset({*_SERVICE_WORDS, "синх", "синхр"})
+# Case/gender endings of Russian surnames and given names. Possessive suffixes
+# (-ов, -ев, -ин) are deliberately not listed: they belong to the surname, so
+# Максимов / Максимова / Максимовым share one stem while Максимович and
+# Максим stay distinct.
+_NAME_ENDINGS = tuple(
+    sorted(
+        {
+            "ого",
+            "ому",
+            "ыми",
+            "ими",
+            "ами",
+            "ями",
+            "ым",
+            "им",
+            "ом",
+            "ем",
+            "ой",
+            "ей",
+            "ою",
+            "ею",
+            "ую",
+            "юю",
+            "ая",
+            "яя",
+            "ое",
+            "ее",
+            "ий",
+            "ый",
+            "ых",
+            "их",
+            "а",
+            "у",
+            "е",
+            "ы",
+            "и",
+            "ю",
+            "я",
+            "о",
+            "ь",
+            "й",
+        },
+        key=len,
+        reverse=True,
+    )
+)
+_MIN_NAME_STEM = 3
+
+
+def _name_stem(token: str) -> str:
+    """Strip case/gender endings until stable so all forms share one stem."""
+
+    if not any("а" <= char <= "я" for char in token):
+        return token
+    while True:
+        for ending in _NAME_ENDINGS:
+            if token.endswith(ending) and len(token) - len(ending) >= _MIN_NAME_STEM:
+                token = token[: -len(ending)]
+                break
+        else:
+            return token
+
+
+def speaker_name_tokens(name: str) -> list[str]:
+    """Comparable tokens of a speaker/source name (not for quote text).
+
+    Drops service labels and numeric tokens/prefixes (dates, clip numbers) and
+    reduces each word to an inflection-tolerant stem.
+    """
+
+    result: list[str] = []
+    for raw in _TOKEN_RE.findall(fold_russian_text(name)):
+        word = raw.lstrip("0123456789")
+        if not word or word in _SPEAKER_LABEL_WORDS:
+            continue
+        stem = _name_stem(word)
+        if stem:
+            result.append(stem)
+    return result
+
+
+# Setting/kinship words in source labels ("Сторожева дача", "Мать"), in stem form.
+_SETTING_WORDS = frozenset(
+    stem for word in ("дача", "дом", "интервью") for stem in speaker_name_tokens(word)
+)
+_KINSHIP_WORDS = frozenset(
+    stem
+    for word in ("отец", "мать", "мама", "папа", "брат", "сестра")
+    for stem in speaker_name_tokens(word)
+)
 
 
 _NEGATION_MARKERS = {
@@ -389,6 +491,69 @@ def _extract_numbers(text: str) -> list[int]:
     return numbers
 
 
+TIMING_UNREFINED_FLAG = "timing_unrefined"
+# Precisions whose word boundaries are NOT trustworthy for automatic assembly:
+# "interpolated" = words spread evenly over a cloud segment span.  Reliable ones:
+# "word" (genuine per-word engine times), "retimed" (cloud words re-aligned by the
+# local Whisper pass, see stage2.index_retiming) and "" (hand-built index with no
+# provenance, kept as before).
+_UNRELIABLE_TIMESTAMP_PRECISIONS = frozenset({"interpolated"})
+
+# Timing plausibility flags (docs/SYNC_MATCH_VERIFICATION.md).
+IMPLAUSIBLE_WORD_RATE_FLAG = "implausible_word_rate"
+COLLAPSED_WORD_TIMES_FLAG = "collapsed_word_times"
+TAIL_TRUNCATED_FLAG = "tail_truncated_vs_local"
+HEAD_TRUNCATED_FLAG = "head_truncated_vs_local"
+RANGE_DISAGREES_FLAG = "range_disagrees_with_local"
+LOCAL_TEXT_MISMATCH_FLAG = "local_text_mismatch"
+RANGE_SOURCE_LOCAL = "local_transcript"
+LOCAL_FALLBACK_STRATEGY = "local_index_fallback"
+_LOCAL_INDEX_KIND = "local_whisper"
+_MIN_WORDS_FOR_RATE = 5
+_MIN_WORDS_FOR_COLLAPSE = 4
+_COLLAPSED_SHARE = 0.6
+_MIN_LOCAL_OVERLAP_SHARE = 0.5
+
+
+def _timing_gate_flags(index: WordIndex) -> list[str]:
+    """``["timing_unrefined"]`` when the index word times are still interpolated.
+
+    The top-level ``timestamp_precision`` is authoritative (a successful local
+    retime sets it to ``retimed``); the backend value is only a fallback for
+    indexes that carry no top-level marker.
+    """
+    metadata = index.metadata if isinstance(index.metadata, dict) else {}
+    precision = str(metadata.get("timestamp_precision") or "").strip().lower()
+    if not precision:
+        backend = metadata.get("backend_metadata")
+        if isinstance(backend, dict):
+            precision = str(backend.get("timestamp_precision") or "").strip().lower()
+    return [TIMING_UNREFINED_FLAG] if precision in _UNRELIABLE_TIMESTAMP_PRECISIONS else []
+
+
+def unreliable_timing_source_ids(indexes: Iterable[WordIndex]) -> set[str]:
+    """Sources whose word times are still interpolated (never retimed or retime rejected).
+
+    The single definition shared by the window refine and the audio verify passes.
+    """
+    return {index.source_id for index in indexes if _timing_gate_flags(index)}
+
+
+def match_timing_unreliable(match: Any, unreliable_sources: set[str]) -> bool:
+    """Whether a match's range rests on unreliable timing.
+
+    True for a match on an unreliable source, a window-refined one (``window_refined``)
+    and one the refine demoted (``review_reason == "timing_unreliable"``): all deserve
+    a listen.
+    """
+    metadata = getattr(match, "metadata", None) or {}
+    return (
+        getattr(match, "source_id", "") in unreliable_sources
+        or bool(metadata.get("window_refined"))
+        or metadata.get("review_reason") == "timing_unreliable"
+    )
+
+
 def _semantic_gate_flags(query_text: str, candidate_text: str) -> list[str]:
     """Detect meaning-inverting divergences that a purely textual similarity
     score cannot see (negation, changed numbers), so a strong fuzzy match can
@@ -443,6 +608,57 @@ def parse_timecode(value: str | float | int | None, fps: float = 25.0) -> float 
     raise ValueError(f"invalid timecode: {value!r}")
 
 
+TIMECODE_ONLY_STRATEGY = "timecode_only"
+TIMECODE_ONLY_REASON = "timecode_only"
+# A bare ``00:05:42`` / ``[1:05:42]`` / ``12:30.05`` block text: the scenario gives only a
+# position in the source and no quote to compare.
+_TIMECODE_ONLY_TEXT = re.compile(r"^\d{1,2}[:.]\d{2}(?:[:.]\d{2}){0,2}$")
+_SENTENCE_END = re.compile(r"[.!?…]+[\"»”)\]]*$")
+TIMECODE_ONLY_FIXED_SEC = 10.0
+TIMECODE_ONLY_MAX_SEC = 30.0
+TIMECODE_ONLY_PAUSE_SEC = 0.7
+TIMECODE_ONLY_MAX_WORD_LEAD_SEC = 5.0
+
+
+def is_timecode_only_text(text: str) -> bool:
+    """True when the whole block text is one timecode (no quote to match)."""
+    return bool(_TIMECODE_ONLY_TEXT.match(str(text or "").strip(" \t[]()—–-")))
+
+
+def _name_keys(value: object) -> set[str]:
+    name = Path(str(value or "").strip().replace("\\", "/")).name.casefold()
+    if not name:
+        return set()
+    return {name, Path(name).stem} if "." in name else {name}
+
+
+def _source_name_keys(source: SyncSource) -> set[str]:
+    values = [
+        source.media_path,
+        source.guide_audio,
+        source.premiere_sequence,
+        source.proxy_sequence_name,
+        source.metadata.get("media_name"),
+        source.metadata.get("audio_guide_name"),
+    ]
+    return set().union(*(_name_keys(value) for value in values))
+
+
+DEFAULT_MAX_INTERNAL_GAP_SEC = 5.0
+
+
+def _default_max_internal_gap_sec() -> float:
+    """Gap gate default; ``SYNC_MATCH_MAX_INTERNAL_GAP_SEC`` overrides it."""
+    raw = os.environ.get("SYNC_MATCH_MAX_INTERNAL_GAP_SEC", "").strip()
+    if not raw:
+        return DEFAULT_MAX_INTERNAL_GAP_SEC
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_MAX_INTERNAL_GAP_SEC
+    return value if isfinite(value) and value > 0 else DEFAULT_MAX_INTERNAL_GAP_SEC
+
+
 @dataclass(frozen=True)
 class MatcherConfig:
     search_window_sec: float = 180.0
@@ -455,6 +671,16 @@ class MatcherConfig:
     # These are editorial handles, not confidence margins.
     head_padding_sec: float = 2.0
     tail_padding_sec: float = 1.5
+    # A candidate stitched across a longer silence between neighbouring words
+    # is not one continuous phrase and must be reviewed by an editor.
+    max_internal_gap_sec: float = field(default_factory=_default_max_internal_gap_sec)
+    # Timing plausibility gates (see docs/SYNC_MATCH_VERIFICATION.md).
+    max_words_per_sec: float = 6.0
+    collapsed_word_sec: float = 0.03
+    # Tolerated disagreement of a match boundary with the local transcript.
+    local_boundary_tolerance_sec: float = 0.4
+    # A match found only in the local index is never auto-assembled by default.
+    local_fallback_auto: bool = False
 
     def __post_init__(self) -> None:
         if self.search_window_sec <= 0:
@@ -471,6 +697,16 @@ class MatcherConfig:
             raise ValueError("review_threshold must not exceed auto_threshold")
         if self.max_alternatives < 0:
             raise ValueError("max_alternatives must not be negative")
+        if not (isfinite(self.max_internal_gap_sec) and self.max_internal_gap_sec > 0):
+            raise ValueError("max_internal_gap_sec must be positive")
+        for name in ("max_words_per_sec", "collapsed_word_sec"):
+            value = getattr(self, name)
+            if not (isfinite(value) and value > 0):
+                raise ValueError(f"{name} must be positive")
+        if not (
+            isfinite(self.local_boundary_tolerance_sec) and self.local_boundary_tolerance_sec >= 0
+        ):
+            raise ValueError("local_boundary_tolerance_sec must not be negative")
 
 
 @dataclass(frozen=True)
@@ -487,6 +723,8 @@ class _Candidate:
     confidence: float
     text: str
     strategy: str
+    max_gap_sec: float = 0.0
+    max_word_duration_sec: float = 0.0
 
 
 def _source_start_tc(source: SyncSource) -> float:
@@ -705,17 +943,372 @@ def _length_samples(min_length: int, max_length: int, target: int) -> tuple[list
     return sorted(values), step
 
 
-def _search_one(
+_CHAR_LEVEL_MAX_LENGTH = 480
+
+
+class _QueryProfile:
+    """Per-request constants of `_score`, computed once instead of per span."""
+
+    __slots__ = (
+        "tokens",
+        "length",
+        "chars",
+        "counts",
+        "content_counts",
+        "content_total",
+        "char_masks",
+    )
+
+    def __init__(self, query: list[str]):
+        self.tokens = query
+        self.length = len(query)
+        self.chars = " ".join(query)
+        self.counts = Counter(query)
+        content = [token for token in query if token not in _STOPWORDS and len(token) >= 3]
+        self.content_total = len(content)
+        self.content_counts = Counter(content)
+        masks: dict[str, int] = {}
+        for position, char in enumerate(self.chars):
+            masks[char] = masks.get(char, 0) | (1 << position)
+        self.char_masks = masks
+
+
+def _matching_total(first: list[str] | str, second: list[str] | str) -> int:
+    matcher = SequenceMatcher(None, first, second, autojunk=False)
+    return sum(block.size for block in matcher.get_matching_blocks())
+
+
+def _lcs_length(profile: _QueryProfile, text: str) -> int:
+    """Longest common subsequence length with the query characters.
+
+    Bit-parallel (Hyyro) LCS. The matching blocks `difflib` finds form a
+    common subsequence, so this is an upper bound of its matched characters.
+    """
+    size = len(profile.chars)
+    full = (1 << size) - 1
+    masks = profile.char_masks
+    vector = full
+    for char in text:
+        mask = masks.get(char)
+        if mask is not None:
+            vector = ((vector + (vector & mask)) | (vector & ~mask)) & full
+    return size - vector.bit_count()
+
+
+def _combine_score(
+    profile: _QueryProfile,
+    span_length: int,
+    matched: int,
+    content_hits: int,
+    char_ratio: float | None,
+) -> float:
+    """`_score` rebuilt from its parts with the identical float operations.
+
+    ``char_ratio=None`` means "unknown, assume the maximum": the result is then
+    an upper bound of the exact score, because every term is monotonic.
+    """
+    ratio = 2.0 * matched / (profile.length + span_length)
+    ordered_coverage = matched / profile.length
+    if profile.content_total:
+        content_coverage = content_hits / profile.content_total
+    else:
+        content_coverage = ordered_coverage
+    if char_ratio is None:
+        char_ratio = 1.0
+    return min(
+        1.0,
+        0.38 * ratio + 0.34 * ordered_coverage + 0.20 * content_coverage + 0.08 * char_ratio,
+    )
+
+
+class _LengthItem:
+    """One candidate span length of a start, refined from cheap bound to exact."""
+
+    __slots__ = ("order", "length", "span", "bound", "tier", "matched", "hits", "chars")
+
+    def __init__(
+        self,
+        order: int,
+        length: int,
+        span: int,
+        bound: float,
+        matched: int,
+        hits: int,
+        chars: int,
+    ):
+        self.order = order
+        self.length = length
+        self.span = span
+        self.bound = bound
+        # 0: multiset bound, 1: exact token-level match, 2: character LCS
+        # bound, 3: exact score.
+        self.tier = 0
+        self.matched = matched
+        self.hits = hits
+        self.chars = chars
+
+
+class _SourceSearch:
+    """Shared, read-only inputs of every start of one `_search_one` call."""
+
+    __slots__ = (
+        "source",
+        "tokens",
+        "norm",
+        "profile",
+        "strategy",
+        "min_length",
+        "max_length",
+        "coarse_lengths",
+        "length_step",
+    )
+
+    def __init__(
+        self,
+        source: SyncSource,
+        tokens: list[_Token],
+        profile: _QueryProfile,
+        strategy: str,
+        min_length: int,
+        max_length: int,
+    ):
+        self.source = source
+        self.tokens = tokens
+        self.norm = [item.normalized for item in tokens]
+        self.profile = profile
+        self.strategy = strategy
+        self.min_length = min_length
+        self.max_length = max_length
+        self.coarse_lengths, self.length_step = _length_samples(
+            min_length, max_length, profile.length
+        )
+
+
+class _StartSearch:
+    """Best span length of one candidate start, resolved lazily.
+
+    The original search scored every sampled length exactly. Here each length
+    first gets a cheap upper bound of its score; exact (expensive) scoring
+    runs only for lengths whose bound can still beat the best exact score of
+    this start, so the chosen length, its score and the tie-breaking (earliest
+    length wins, as with the strict ``>`` of the original loop) are identical.
+    """
+
+    __slots__ = ("search", "start", "items", "best", "stage", "extra_bound", "seen_spans")
+
+    def __init__(self, search: _SourceSearch, start: int):
+        self.search = search
+        self.start = start
+        self.best: _LengthItem | None = None
+        self.stage = 1
+        self.seen_spans: set[int] = set()
+        self.items: list[_LengthItem] = []
+        self.extra_bound = -1.0
+        self._init_stage_one()
+
+    def _prefix_stats(self, longest: int) -> list[tuple[int, int, int]]:
+        """Per prefix length: (multiset overlap, content hits, char length)."""
+        search = self.search
+        profile = search.profile
+        counts = profile.counts
+        content_counts = profile.content_counts
+        norm = search.norm
+        used: dict[str, int] = {}
+        seen: set[str] = set()
+        overlap = 0
+        hits = 0
+        chars = -1
+        stats: list[tuple[int, int, int]] = [(0, 0, 0)]
+        for position in range(self.start, self.start + longest):
+            token = norm[position]
+            chars += len(token) + 1
+            taken = used.get(token, 0)
+            if taken < counts.get(token, 0):
+                used[token] = taken + 1
+                overlap += 1
+            if token not in seen:
+                seen.add(token)
+                hits += content_counts.get(token, 0)
+            stats.append((overlap, hits, chars))
+        return stats
+
+    def _bound(self, span: int, overlap: int, hits: int, chars: int) -> float:
+        profile = self.search.profile
+        if max(len(profile.chars), chars) <= _CHAR_LEVEL_MAX_LENGTH:
+            return _combine_score(profile, span, overlap, hits, None)
+        # Long text: `_score` reuses the token ratio in place of the char ratio.
+        ratio = 2.0 * overlap / (profile.length + span)
+        return _combine_score(profile, span, overlap, hits, ratio)
+
+    def _make_item(self, order: int, length: int, stats: list[tuple[int, int, int]]) -> _LengthItem:
+        span = min(length, len(self.search.norm) - self.start)
+        overlap, hits, chars = stats[span]
+        return _LengthItem(
+            order, length, span, self._bound(span, overlap, hits, chars), overlap, hits, chars
+        )
+
+    def _init_stage_one(self) -> None:
+        search = self.search
+        longest = min(search.max_length, len(search.norm) - self.start)
+        stats = self._prefix_stats(longest)
+        seen_spans: set[int] = set()
+        for order, length in enumerate(search.coarse_lengths):
+            span = min(length, len(search.norm) - self.start)
+            if span in seen_spans:
+                # Truncated at the transcript end: same span, same score,
+                # and an equal score never replaces the earlier length.
+                continue
+            seen_spans.add(span)
+            self.items.append(self._make_item(order, length, stats))
+        self.seen_spans = seen_spans
+        if search.length_step > 1:
+            # Any non-sampled length may become a refinement candidate.
+            coarse = set(search.coarse_lengths)
+            for length in range(search.min_length, search.max_length + 1):
+                if length in coarse:
+                    continue
+                span = min(length, len(search.norm) - self.start)
+                if span in seen_spans:
+                    continue
+                overlap, hits, chars = stats[span]
+                self.extra_bound = max(self.extra_bound, self._bound(span, overlap, hits, chars))
+
+    @property
+    def done(self) -> bool:
+        return self.stage == 0
+
+    @property
+    def bound(self) -> float:
+        """Upper bound of the final confidence of this start."""
+        value = self.best.bound if self.best is not None else -1.0
+        for item in self.items:
+            if item.bound > value:
+                value = item.bound
+        if self.stage == 1 and self.extra_bound > value:
+            value = self.extra_bound
+        return value
+
+    def _beaten(self, item: _LengthItem) -> bool:
+        best = self.best
+        if best is None:
+            return False
+        return item.bound < best.bound or (item.bound == best.bound and item.order > best.order)
+
+    def _prune(self) -> None:
+        if self.best is not None:
+            self.items = [item for item in self.items if not self._beaten(item)]
+
+    def _exact_item(self, item: _LengthItem) -> None:
+        search = self.search
+        profile = search.profile
+        span_tokens = search.norm[self.start : self.start + item.span]
+        if item.tier == 0:
+            item.matched = _matching_total(profile.tokens, span_tokens)
+            item.tier = 1
+            item.bound = self._bound(item.span, item.matched, item.hits, item.chars)
+            return
+        ratio = 2.0 * item.matched / (profile.length + item.span)
+        if max(len(profile.chars), item.chars) <= _CHAR_LEVEL_MAX_LENGTH:
+            joined = " ".join(span_tokens)
+            if item.tier == 1:
+                lcs = _lcs_length(profile, joined)
+                char_bound = 2.0 * lcs / (len(profile.chars) + item.chars)
+                item.bound = _combine_score(profile, item.span, item.matched, item.hits, char_bound)
+                item.tier = 2
+                return
+            char_ratio = SequenceMatcher(None, profile.chars, joined, autojunk=False).ratio()
+        else:
+            char_ratio = ratio
+        item.bound = _combine_score(profile, item.span, item.matched, item.hits, char_ratio)
+        item.tier = 3
+
+    def refine(self) -> None:
+        """Advance the most promising length of this start by one tier."""
+        item = max(self.items, key=lambda value: (value.bound, -value.order), default=None)
+        if item is not None:
+            self._exact_item(item)
+            if item.tier == 3:
+                self.items.remove(item)
+                best = self.best
+                if best is None or item.bound > best.bound:
+                    self.best = item
+                elif item.bound == best.bound and item.order < best.order:
+                    self.best = item
+                self._prune()
+        if self.items:
+            return
+        if self.stage == 1 and self.search.length_step > 1 and self.best is not None:
+            self._start_refinement()
+        else:
+            self.stage = 0
+
+    def _start_refinement(self) -> None:
+        search = self.search
+        assert self.best is not None
+        coarse = set(search.coarse_lengths)
+        refine_start = max(search.min_length, self.best.length - search.length_step)
+        refine_end = min(search.max_length, self.best.length + search.length_step)
+        self.stage = 2
+        self.extra_bound = -1.0
+        lengths = [
+            length
+            for length in range(refine_start, refine_end + 1)
+            if length not in coarse
+            and min(length, len(search.norm) - self.start) not in self.seen_spans
+        ]
+        if not lengths:
+            self.stage = 0
+            return
+        longest = min(max(lengths), len(search.norm) - self.start)
+        stats = self._prefix_stats(longest)
+        # Refinement lengths follow every sampled one, and only a strictly
+        # better score replaces the best, so they never win ties.
+        base = len(search.coarse_lengths)
+        seen: set[int] = set()
+        for offset, length in enumerate(lengths):
+            span = min(length, len(search.norm) - self.start)
+            if span in seen:
+                continue
+            seen.add(span)
+            self.items.append(self._make_item(base + offset, length, stats))
+        self._prune()
+        if not self.items:
+            self.stage = 0
+
+    def candidate(self) -> _Candidate:
+        search = self.search
+        best = self.best
+        assert best is not None
+        span = search.tokens[self.start : self.start + best.span]
+        source = search.source
+        return _Candidate(
+            source_id=source.id,
+            start=max(0.0, span[0].word.start + source.guide_offset_sec),
+            end=span[-1].word.end + source.guide_offset_sec,
+            confidence=best.bound,
+            text=" ".join(item.word.word for item in span),
+            strategy=search.strategy,
+            max_gap_sec=max(
+                (max(0.0, right.word.start - left.word.end) for left, right in zip(span, span[1:])),
+                default=0.0,
+            ),
+            max_word_duration_sec=max(item.word.end - item.word.start for item in span),
+        )
+
+
+def _prepare_search(
     source: SyncSource,
     index: WordIndex,
-    query: list[str],
+    profile: _QueryProfile,
     approx: float | None,
     window: float | None,
     strategy: str,
     timed_tokens: list[_Token] | None = None,
     max_starts: int = _MAX_CANDIDATE_STARTS,
     exclude_word_time_range: tuple[float, float] | None = None,
-) -> list[_Candidate]:
+) -> tuple[_SourceSearch, list[int]] | None:
+    """Select the transcript window and candidate starts of one source."""
+    query = profile.tokens
     all_tokens = timed_tokens if timed_tokens is not None else _timed_tokens(index)
     if approx is not None and window is not None:
         guide_approx = approx - source.guide_offset_sec
@@ -726,14 +1319,12 @@ def _search_one(
     else:
         tokens = all_tokens
     if not tokens:
-        return []
+        return None
 
     min_length = max(1, len(query) - max(3, len(query) // 3))
     if len(tokens) < min_length or max_starts <= 0:
-        return []
+        return None
     max_length = min(len(tokens), len(query) + max(5, len(query) // 2))
-    coarse_lengths, length_step = _length_samples(min_length, max_length, len(query))
-    candidates: list[_Candidate] = []
     latest_start = len(tokens) - min_length
     eligible_starts: Iterable[int] = range(latest_start + 1)
     if exclude_word_time_range is not None:
@@ -746,47 +1337,48 @@ def _search_one(
                 and tokens[start].word.start <= excluded_upper
             )
         ]
-    for start in _candidate_starts(
+    starts = _candidate_starts(
         query,
         tokens,
         max_starts=max_starts,
         eligible_starts=eligible_starts,
-    ):
-        best: _Candidate | None = None
+    )
+    search = _SourceSearch(source, tokens, profile, strategy, min_length, max_length)
+    return search, starts
 
-        def score_length(length: int) -> _Candidate | None:
-            span = tokens[start : start + length]
-            if len(span) < min_length:
-                return None
-            confidence = _score(query, [item.normalized for item in span])
-            return _Candidate(
-                source_id=source.id,
-                start=max(0.0, span[0].word.start + source.guide_offset_sec),
-                end=span[-1].word.end + source.guide_offset_sec,
-                confidence=confidence,
-                text=" ".join(item.word.word for item in span),
-                strategy=strategy,
-            )
 
-        best_length = min_length
-        for length in coarse_lengths:
-            current = score_length(length)
-            if current is None:
-                continue
-            if best is None or current.confidence > best.confidence:
-                best = current
-                best_length = length
-        if best is not None and length_step > 1:
-            refine_start = max(min_length, best_length - length_step)
-            refine_end = min(max_length, best_length + length_step)
-            for length in range(refine_start, refine_end + 1):
-                if length in coarse_lengths:
-                    continue
-                current = score_length(length)
-                if current is not None and current.confidence > best.confidence:
-                    best = current
-        if best is not None:
-            candidates.append(best)
+def _search_one(
+    source: SyncSource,
+    index: WordIndex,
+    query: list[str],
+    approx: float | None,
+    window: float | None,
+    strategy: str,
+    timed_tokens: list[_Token] | None = None,
+    max_starts: int = _MAX_CANDIDATE_STARTS,
+    exclude_word_time_range: tuple[float, float] | None = None,
+) -> list[_Candidate]:
+    """Best span of every candidate start of one source (exhaustive)."""
+    prepared = _prepare_search(
+        source,
+        index,
+        _QueryProfile(query),
+        approx,
+        window,
+        strategy,
+        timed_tokens,
+        max_starts,
+        exclude_word_time_range,
+    )
+    if prepared is None:
+        return []
+    search, starts = prepared
+    candidates: list[_Candidate] = []
+    for start in starts:
+        state = _StartSearch(search, start)
+        while not state.done:
+            state.refine()
+        candidates.append(state.candidate())
     return candidates
 
 
@@ -844,12 +1436,142 @@ def _has_usable_range(
     return end - start > 0.001
 
 
+class _BestFirstSearch:
+    """Scores candidate starts of all sources best-bound-first, stopping early.
+
+    The matcher only reads the first ``needed`` entries of the ranked,
+    de-duplicated candidate list (best, runner-up and alternatives). Ranking
+    and de-duplication walk the list in descending confidence and each entry's
+    fate depends only on entries above it, so the leading entries whose
+    confidence is strictly above the upper bound of every start not yet scored
+    are exactly the leading entries of the exhaustive result. Searching stops
+    as soon as the ``needed``-th entry clears that bound. Entries below the
+    cut are simply never scored; they cannot reach the output.
+    """
+
+    def __init__(
+        self,
+        sources: dict[str, SyncSource],
+        config: MatcherConfig,
+        needed: int,
+    ):
+        self._sources = sources
+        self._config = config
+        self._needed = needed
+        self._heap: list[tuple[float, int, int, int, _StartSearch]] = []
+        self._sequence = 0
+        # (source order, start, candidate) per phase, in scoring-independent order.
+        self._completed: dict[int, list[tuple[int, int, _Candidate]]] = {1: [], 2: []}
+        self._ranked: list[_Candidate] | None = None
+        self._ranked_phase = 1
+        self._cut: float | None = None
+
+    def add(self, phase: int, source_order: int, search: _SourceSearch, starts: list[int]) -> None:
+        for start in starts:
+            state = _StartSearch(search, start)
+            self._push(phase, source_order, state)
+
+    def _push(self, phase: int, source_order: int, state: _StartSearch) -> None:
+        self._sequence += 1
+        heapq.heappush(self._heap, (-state.bound, self._sequence, phase, source_order, state))
+
+    @property
+    def unscored_bound(self) -> float:
+        return -self._heap[0][0] if self._heap else -1.0
+
+    def _usable_ranked(self, candidates: Iterable[_Candidate]) -> list[_Candidate]:
+        return [
+            item
+            for item in _deduplicate(candidates)
+            if _has_usable_range(item, self._sources[item.source_id], self._config)
+        ]
+
+    def _phase_candidates(self, phase: int) -> list[_Candidate]:
+        return [item for _order, _start, item in sorted(self._completed[phase], key=_by_position)]
+
+    def ranked(self, phase: int) -> list[_Candidate]:
+        """Ranked usable candidates scored so far (``phase`` 2 = merged with fallback)."""
+        if self._ranked is None or self._ranked_phase != phase:
+            local = self._usable_ranked(self._phase_candidates(1))
+            if phase == 1:
+                self._ranked = local
+            else:
+                self._ranked = self._usable_ranked([*local, *self._phase_candidates(2)])
+            self._ranked_phase = phase
+            self._cut = (
+                self._ranked[self._needed - 1].confidence
+                if len(self._ranked) >= self._needed
+                else None
+            )
+        return self._ranked
+
+    def run(self, phase: int, finished: Callable[[list[_Candidate], float], bool]) -> None:
+        """Score starts until ``finished(ranked, unscored_bound)`` or none are left."""
+        while self._heap:
+            if finished(self.ranked(phase), self.unscored_bound):
+                return
+            _bound, _sequence, state_phase, source_order, state = heapq.heappop(self._heap)
+            if state.done:
+                candidate = state.candidate()
+                self._completed[state_phase].append((source_order, state.start, candidate))
+                # A candidate under the current cut cannot change the leading entries.
+                if self._cut is None or candidate.confidence >= self._cut:
+                    self._ranked = None
+                continue
+            state.refine()
+            self._push(state_phase, source_order, state)
+
+    def enough(self, ranked: list[_Candidate], unscored_bound: float) -> bool:
+        return len(ranked) >= self._needed and ranked[self._needed - 1].confidence > unscored_bound
+
+
+def _by_position(entry: tuple[int, int, _Candidate]) -> tuple[int, int]:
+    return entry[0], entry[1]
+
+
+def _overlap_share(first: tuple[float, float], second: tuple[float, float]) -> float:
+    """Intersection as a share of the shorter range."""
+    shorter = min(first[1] - first[0], second[1] - second[0])
+    if shorter <= 0:
+        return 0.0
+    return max(0.0, min(first[1], second[1]) - max(first[0], second[0])) / shorter
+
+
+def _merge_alternatives(
+    first: Iterable[SyncAlternative],
+    second: Iterable[SyncAlternative],
+    *,
+    limit: int,
+    exclude: tuple[str, float | None, float | None] | None = None,
+) -> list[SyncAlternative]:
+    """``first`` then ``second``, dropping ranges that duplicate an earlier one."""
+    kept: list[SyncAlternative] = []
+    for item in [*first, *second]:
+        span = (item.source_in_sec, item.source_out_sec)
+        duplicate = any(
+            other.source_id == item.source_id
+            and _overlap_share(span, (other.source_in_sec, other.source_out_sec))
+            >= _DUPLICATE_MIN_OVERLAP_RATIO
+            for other in kept
+        )
+        if exclude is not None and exclude[1] is not None and exclude[2] is not None:
+            duplicate = duplicate or (
+                item.source_id == exclude[0]
+                and _overlap_share(span, (exclude[1], exclude[2])) >= _DUPLICATE_MIN_OVERLAP_RATIO
+            )
+        if not duplicate:
+            kept.append(item)
+    return kept[: max(0, limit)]
+
+
 class SyncMatcher:
     def __init__(
         self,
         sources: Iterable[SyncSource],
         indexes: Iterable[WordIndex],
         config: MatcherConfig | None = None,
+        *,
+        local_indexes: Iterable[WordIndex] | None = None,
     ):
         self.sources = {item.id: item for item in sources}
         self.indexes = {item.source_id: item for item in indexes}
@@ -857,10 +1579,28 @@ class SyncMatcher:
             source_id: _timed_tokens(index) for source_id, index in self.indexes.items()
         }
         self.speaker_tokens = {
-            source_id: [tokens for name in source.speaker_names if (tokens := normalize_text(name))]
+            source_id: [
+                tokens for name in source.speaker_names if (tokens := speaker_name_tokens(name))
+            ]
             for source_id, source in self.sources.items()
         }
         self.config = config or MatcherConfig()
+        # Local-Whisper word indexes (same time base): a fallback search for phrases the
+        # primary index lacks and a cross-check of the chosen speech range.
+        self.local_indexes = {
+            item.source_id: item
+            for item in (local_indexes or ())
+            if item.source_id in self.sources and item.words
+        }
+        self._local_matcher_instance: SyncMatcher | None = None
+        self._sorted_words: dict[str, tuple[list[WordTimestamp], list[float]]] = {}
+
+    def _local_matcher(self) -> "SyncMatcher":
+        if self._local_matcher_instance is None:
+            self._local_matcher_instance = SyncMatcher(
+                self.sources.values(), self.local_indexes.values(), self.config
+            )
+        return self._local_matcher_instance
 
     def _eligible_sources(
         self, request: AlignmentRequest
@@ -875,7 +1615,16 @@ class SyncMatcher:
                 [],
             )
         available = [source for source in self.sources.values() if source.id in self.indexes]
-        speaker_tokens = normalize_text(request.speaker)
+        # Role descriptions after a comma are not part of a person's name.
+        # A leading service label ("СНХ, Максимова") falls through to the next part.
+        speaker_tokens = next(
+            (
+                tokens
+                for part in request.speaker.split(",")
+                if (tokens := speaker_name_tokens(part))
+            ),
+            [],
+        )
         if not speaker_tokens:
             return available, []
         universal = [source for source in available if source.all_speakers]
@@ -899,30 +1648,90 @@ class SyncMatcher:
         if exact:
             selected = with_universal(prefer_rendered_viewings(exact))
         else:
-            query_name = set(speaker_tokens)
-            fuzzy = [
+            surname = speaker_tokens[-1]
+
+            def named_alias_match(tokens: list[str]) -> bool:
+                if not tokens:
+                    return False
+                # Source labels may contain a date prefix or a setting after
+                # the surname ("40726 Стычкин", "Сторожева дача").
+                words = tokens
+                if words[-1] == surname:
+                    return (
+                        len(speaker_tokens) == 1 or len(words) == 1 or words[0] == speaker_tokens[0]
+                    )
+                return (
+                    words[0] == surname
+                    and len(words) == 2
+                    and (words[1] in _SETTING_WORDS or surname in _KINSHIP_WORDS)
+                )
+
+            surname_matches = [
                 source
                 for source in available
-                if any(
-                    query_name.intersection(tokens)
-                    or SequenceMatcher(
-                        None, " ".join(speaker_tokens), " ".join(tokens), autojunk=False
-                    ).ratio()
-                    >= 0.72
-                    for tokens in source_speaker_tokens(source)
-                )
+                if any(named_alias_match(tokens) for tokens in source_speaker_tokens(source))
             ]
-            if fuzzy:
-                selected = with_universal(prefer_rendered_viewings(fuzzy))
+            if surname_matches:
+                selected = with_universal(prefer_rendered_viewings(surname_matches))
             else:
-                # A source registered without speaker metadata remains
-                # searchable, but a clearly different named speaker is not
-                # searched in this interview.
-                selected = with_universal(
-                    prefer_rendered_viewings(
-                        [source for source in available if not source_speaker_tokens(source)]
+                # An explicitly registered short alias can be a stage name
+                # or familiar given name, e.g. Луэлла for Луэлла Краснощекова.
+                registered_aliases = [
+                    source
+                    for source in available
+                    if len(speaker_tokens) > 1
+                    and any(
+                        speaker_name_tokens(alias) == speaker_tokens[:1]
+                        for alias in source.speakers
                     )
-                )
+                ]
+                query_words = speaker_name_tokens(request.speaker)
+                titled_sources = [
+                    source
+                    for source in available
+                    if any(
+                        len(alias_tokens := speaker_name_tokens(alias)) > 1
+                        and any(
+                            query_words[index : index + len(alias_tokens)] == alias_tokens
+                            for index in range(len(query_words) - len(alias_tokens) + 1)
+                        )
+                        for alias in source.speaker_names
+                    )
+                ]
+                if registered_aliases or titled_sources:
+                    selected = with_universal(
+                        prefer_rendered_viewings(registered_aliases or titled_sources)
+                    )
+                else:
+                    # Inflected full Russian names may differ after the text
+                    # stemmer (Иванов / Иванова). Require both name parts and a
+                    # strong whole-name match; never fuzzy-match a lone word.
+                    inflected_full = [
+                        source
+                        for source in available
+                        if any(
+                            len(tokens) > 1
+                            and len(speaker_tokens) > 1
+                            and SequenceMatcher(
+                                None, " ".join(speaker_tokens), " ".join(tokens), autojunk=False
+                            ).ratio()
+                            >= 0.9
+                            for tokens in source_speaker_tokens(source)
+                        )
+                    ]
+                    if inflected_full:
+                        selected = with_universal(prefer_rendered_viewings(inflected_full))
+                    else:
+                        # Sources without speaker metadata remain searchable.
+                        selected = with_universal(
+                            prefer_rendered_viewings(
+                                [
+                                    source
+                                    for source in available
+                                    if not source_speaker_tokens(source)
+                                ]
+                            )
+                        )
         selected_ids = {source.id for source in selected}
         # Sources excluded purely because their registered speaker names did
         # not match the request are surfaced so the UI can explain a
@@ -935,6 +1744,371 @@ class SyncMatcher:
         return selected, filtered
 
     def match(self, request: AlignmentRequest) -> SyncMatch:
+        if is_timecode_only_text(request.text):
+            return self._timecode_only_match(request)
+        result = self._search_match(request)
+        if (
+            result.status == "not_found"
+            and self.local_indexes
+            and result.metadata.get("unmatched_reason")
+            in {"no_candidate", "below_review_threshold"}
+        ):
+            return self._local_fallback(request, result)
+        return result
+
+    def _timecode_only_range(
+        self, request: AlignmentRequest, source: SyncSource
+    ) -> dict[str, Any] | None:
+        """Candidate range at the scenario timecode, or None when it is outside the source."""
+        position = _approx_for_source(request, source)
+        if position is None:
+            return None
+        offset = source.guide_offset_sec
+        guide = position - offset
+        words = sorted(self.indexes[source.id].words, key=lambda word: word.start)
+        last_end = words[-1].end if words else 0.0
+        if source.duration_sec > 0:
+            if position >= source.duration_sec:
+                return None
+        elif words and guide > last_end + TIMECODE_ONLY_MAX_WORD_LEAD_SEC:
+            return None
+        first = next((i for i, word in enumerate(words) if word.start >= guide - 0.05), None)
+        picked: list[WordTimestamp] = []
+        if first is not None and words[first].start - guide <= TIMECODE_ONLY_MAX_WORD_LEAD_SEC:
+            picked = [words[first]]
+            for word in words[first + 1 :]:
+                previous = picked[-1]
+                if (
+                    _SENTENCE_END.search(previous.word.strip())
+                    or word.start - previous.end > TIMECODE_ONLY_PAUSE_SEC
+                    or word.end - picked[0].start > TIMECODE_ONLY_MAX_SEC
+                ):
+                    break
+                picked.append(word)
+        if picked:
+            speech_in = picked[0].start + offset
+            speech_out = min(picked[-1].end + offset, speech_in + TIMECODE_ONLY_MAX_SEC)
+        else:
+            speech_in = position
+            speech_out = position + TIMECODE_ONLY_FIXED_SEC
+        start = max(0.0, position - self.config.head_padding_sec)
+        end = speech_out + self.config.tail_padding_sec
+        if source.duration_sec > 0:
+            start = min(source.duration_sec, start)
+            end = min(source.duration_sec, end)
+            speech_out = min(source.duration_sec, speech_out)
+        return {
+            "source_id": source.id,
+            "in": start,
+            "out": max(start, end),
+            "speech_in": min(speech_in, speech_out),
+            "speech_out": speech_out,
+            "text": " ".join(word.word for word in picked),
+            "words": len(picked),
+        }
+
+    def _timecode_only_match(self, request: AlignmentRequest) -> SyncMatch:
+        """A block with a timecode instead of a quote: a review candidate right on that timecode."""
+        if request.approximate_timecode in (None, ""):
+            request = replace(request, approximate_timecode=request.text.strip(" \t[]()—–-"))
+        speaker_filtered: list[dict[str, Any]] = []
+        available = [source for source in self.sources.values() if source.id in self.indexes]
+        if request.source_ids:
+            available = [source for source in available if source.id in request.source_ids]
+        hint_keys = _name_keys(request.source_hint)
+        named = [source for source in available if hint_keys & _source_name_keys(source)]
+        if named:
+            sources = named
+        else:
+            sources, speaker_filtered = self._eligible_sources(request)
+
+        def unmatched(reason: str) -> SyncMatch:
+            metadata: dict[str, Any] = {"unmatched_reason": reason}
+            if speaker_filtered:
+                metadata["speaker_filtered_sources"] = speaker_filtered
+            return SyncMatch(
+                segment_id=request.segment_id,
+                query_text=request.text,
+                speaker=request.speaker,
+                approximate_timecode=str(request.approximate_timecode or ""),
+                status="not_found",
+                strategy=TIMECODE_ONLY_STRATEGY,
+                metadata=metadata,
+            )
+
+        if not sources:
+            return unmatched("no_eligible_source")
+        ranges = [
+            item for source in sources if (item := self._timecode_only_range(request, source))
+        ]
+        if not ranges:
+            return unmatched("timecode_out_of_range")
+        best, rest = ranges[0], ranges[1:]
+        alternatives = [
+            SyncAlternative(item["source_id"], item["in"], item["out"], 0.0, item["text"])
+            for item in rest[: self.config.max_alternatives]
+        ]
+        metadata = {
+            "review_reason": TIMECODE_ONLY_REASON,
+            "timecode_mode": request.timecode_mode,
+            "source_hint": request.source_hint,
+            "source_matched_by_name": bool(named),
+            "speech_in_sec": round(best["speech_in"], 4),
+            "speech_out_sec": round(best["speech_out"], 4),
+            "head_padding_sec": self.config.head_padding_sec,
+            "tail_padding_sec": self.config.tail_padding_sec,
+            "range_from_words": bool(best["words"]),
+        }
+        if speaker_filtered:
+            metadata["speaker_filtered_sources"] = speaker_filtered
+        return SyncMatch(
+            segment_id=request.segment_id,
+            query_text=request.text,
+            speaker=request.speaker,
+            approximate_timecode=str(request.approximate_timecode or ""),
+            source_id=best["source_id"],
+            source_in_sec=best["in"],
+            source_out_sec=best["out"],
+            confidence=0.0,
+            status="needs_review",
+            matched_text=best["text"],
+            strategy=TIMECODE_ONLY_STRATEGY,
+            alternatives=alternatives,
+            metadata=metadata,
+        )
+
+    def _local_fallback(self, request: AlignmentRequest, primary: SyncMatch) -> SyncMatch:
+        """Retry a weak/absent primary result against the local-Whisper index."""
+        # Speaker eligibility is decided on the primary sources; the local matcher only
+        # sees the ones that also have a local index (it must not re-filter a reduced set).
+        eligible, _filtered = self._eligible_sources(request)
+        source_ids = tuple(source.id for source in eligible if source.id in self.local_indexes)
+        if not source_ids:
+            return primary  # no local index for the eligible sources: nothing was tried
+        local_request = replace(request, source_ids=source_ids)
+        found = self._local_matcher()._search_match(local_request)
+        if found.metadata.get("unmatched_reason") in {"no_eligible_source", "query_too_short"}:
+            return primary
+        if found.status == "not_found":
+            primary.metadata["local_fallback_tried"] = True
+            primary.metadata["local_best_confidence"] = found.confidence
+            return primary
+        status: MatchStatus = (
+            "auto_matched"
+            if self.config.local_fallback_auto and found.status == "auto_matched"
+            else "needs_review"
+        )
+        metadata = dict(found.metadata)
+        metadata.update(
+            {
+                "index_kind": _LOCAL_INDEX_KIND,
+                "primary_confidence": primary.confidence,
+                "primary_unmatched_reason": primary.metadata.get("unmatched_reason"),
+                "local_search_strategy": found.strategy,
+            }
+        )
+        if status != "auto_matched":
+            metadata["review_reason"] = LOCAL_FALLBACK_STRATEGY
+        if "speaker_filtered_sources" in primary.metadata:
+            metadata.setdefault(
+                "speaker_filtered_sources", primary.metadata["speaker_filtered_sources"]
+            )
+        alternatives = _merge_alternatives(
+            found.alternatives,
+            primary.alternatives,
+            limit=self.config.max_alternatives,
+            exclude=(found.source_id, found.source_in_sec, found.source_out_sec),
+        )
+        return SyncMatch(
+            segment_id=found.segment_id,
+            query_text=found.query_text,
+            speaker=found.speaker,
+            approximate_timecode=found.approximate_timecode,
+            source_id=found.source_id,
+            source_in_sec=found.source_in_sec,
+            source_out_sec=found.source_out_sec,
+            confidence=found.confidence,
+            status=status,
+            matched_text=found.matched_text,
+            strategy=LOCAL_FALLBACK_STRATEGY,
+            alternatives=alternatives,
+            metadata=metadata,
+        )
+
+    def _words_in_range(self, source_id: str, start: float, end: float) -> list[WordTimestamp]:
+        """Index words inside a candidate range (candidate times include guide_offset)."""
+        cached = self._sorted_words.get(source_id)
+        if cached is None:
+            # The bisect below needs words ordered by start; do not rely on the caller.
+            ordered = sorted(self.indexes[source_id].words, key=lambda word: word.start)
+            cached = self._sorted_words[source_id] = (ordered, [word.start for word in ordered])
+        words, starts = cached
+        offset = self.sources[source_id].guide_offset_sec
+        low, high = start - offset - 1e-6, end - offset + 1e-6
+        result: list[WordTimestamp] = []
+        position = bisect_left(starts, low)
+        while position < len(words) and words[position].start <= high:
+            if words[position].end <= high:
+                result.append(words[position])
+            position += 1
+        return result
+
+    def _rate_flags(self, best: _Candidate) -> list[str]:
+        """Impossible speech density: too many words per second, or collapsed words."""
+        words = self._words_in_range(best.source_id, best.start, best.end)
+        count = len(words)
+        flags: list[str] = []
+        duration = best.end - best.start
+        if count >= _MIN_WORDS_FOR_RATE and (
+            duration <= 0 or count / duration > self.config.max_words_per_sec
+        ):
+            flags.append(IMPLAUSIBLE_WORD_RATE_FLAG)
+        if count >= _MIN_WORDS_FOR_COLLAPSE:
+            collapsed = sum(
+                1 for word in words if word.end - word.start <= self.config.collapsed_word_sec
+            )
+            if collapsed / count >= _COLLAPSED_SHARE:
+                flags.append(COLLAPSED_WORD_TIMES_FLAG)
+        return flags
+
+    def _local_consistency(
+        self, request: AlignmentRequest, best: _Candidate
+    ) -> tuple[list[str], dict[str, Any], SyncAlternative | None, SyncMatch | None]:
+        """Cross-check the chosen speech range against the local transcript.
+
+        Only a near-timecode search around ``speech_in`` runs (no global fallback).
+        The fourth item is the local match to adopt instead of the cloud range: it is set
+        only when the range disagrees/is truncated AND the local transcript holds the
+        whole query unambiguously (the local search itself is ``auto_matched``: the usual
+        ``auto_threshold``, ambiguity margin, semantic/gap/rate gates).  Weak or ambiguous
+        local evidence leaves the cloud range under review.
+        """
+        if best.source_id not in self.local_indexes:
+            return [], {}, None, None
+        probe = AlignmentRequest(
+            segment_id=request.segment_id,
+            text=request.text,
+            speaker=request.speaker,
+            approximate_timecode=best.start,
+            source_ids=(best.source_id,),
+            timecode_mode="relative",
+        )
+        found = self._local_matcher()._search_match(probe, global_fallback=False)
+        if found.status == "not_found":
+            reason = found.metadata.get("unmatched_reason")
+            # No local words around the range is absence of evidence, not a contradiction.
+            if reason == "below_review_threshold" and best.confidence >= self.config.auto_threshold:
+                return (
+                    [LOCAL_TEXT_MISMATCH_FLAG],
+                    {"local_confidence": found.confidence},
+                    None,
+                    None,
+                )
+            return [], {}, None, None
+        local_in = float(found.metadata.get("speech_in_sec", best.start))
+        local_out = float(found.metadata.get("speech_out_sec", best.end))
+        tolerance = self.config.local_boundary_tolerance_sec
+        flags: list[str] = []
+        if local_out > best.end + tolerance:
+            flags.append(TAIL_TRUNCATED_FLAG)
+        if local_in < best.start - tolerance:
+            flags.append(HEAD_TRUNCATED_FLAG)
+        local_length = local_out - local_in
+        overlap = max(0.0, min(local_out, best.end) - max(local_in, best.start))
+        if local_length > 0 and overlap < _MIN_LOCAL_OVERLAP_SHARE * local_length:
+            flags.append(RANGE_DISAGREES_FLAG)
+        if not flags:
+            return [], {}, None, None
+        adopted = (
+            found
+            if found.status == "auto_matched"
+            and found.source_id == best.source_id
+            and found.source_in_sec is not None
+            and found.source_out_sec is not None
+            and local_out > local_in
+            else None
+        )
+        alternative = SyncAlternative(
+            best.source_id,
+            found.source_in_sec if found.source_in_sec is not None else local_in,
+            found.source_out_sec if found.source_out_sec is not None else local_out,
+            found.confidence,
+            found.matched_text,
+        )
+        return (
+            flags,
+            {
+                "local_speech_in_sec": round(local_in, 4),
+                "local_speech_out_sec": round(local_out, 4),
+                "local_confidence": found.confidence,
+            },
+            alternative,
+            adopted,
+        )
+
+    def _corrected_match(
+        self,
+        request: AlignmentRequest,
+        best: _Candidate,
+        local_range: SyncMatch,
+        *,
+        status: MatchStatus,
+        cloud_range: tuple[float, float],
+        cloud_flags: list[str],
+        cloud_timing_flags: list[str],
+        alternatives: list[SyncAlternative],
+        speaker_filtered: list[dict[str, Any]],
+    ) -> SyncMatch:
+        """Match whose range comes from the local transcript; the cloud range is kept for audit."""
+        assert local_range.source_in_sec is not None and local_range.source_out_sec is not None
+        metadata: dict[str, Any] = {
+            **local_range.metadata,
+            "timecode_mode": request.timecode_mode,
+            "range_source": RANGE_SOURCE_LOCAL,
+            "range_corrected_flags": cloud_flags,
+            "cloud_speech_in_sec": round(best.start, 4),
+            "cloud_speech_out_sec": round(best.end, 4),
+            "cloud_source_in_sec": round(cloud_range[0], 4),
+            "cloud_source_out_sec": round(cloud_range[1], 4),
+            "cloud_confidence": round(best.confidence, 4),
+            "cloud_timing_flags": cloud_timing_flags,
+        }
+        if speaker_filtered:
+            metadata["speaker_filtered_sources"] = speaker_filtered
+        if self.config.max_alternatives > 0:
+            # The replaced cloud range stays selectable for the editor.
+            alternatives = _merge_alternatives(
+                [
+                    SyncAlternative(
+                        best.source_id,
+                        cloud_range[0],
+                        cloud_range[1],
+                        round(best.confidence, 4),
+                        best.text,
+                    )
+                ],
+                alternatives,
+                limit=self.config.max_alternatives,
+            )
+        return SyncMatch(
+            segment_id=request.segment_id,
+            query_text=request.text,
+            speaker=request.speaker,
+            approximate_timecode=str(request.approximate_timecode or ""),
+            source_id=best.source_id,
+            source_in_sec=local_range.source_in_sec,
+            source_out_sec=local_range.source_out_sec,
+            confidence=local_range.confidence,
+            status=status,
+            matched_text=local_range.matched_text,
+            strategy=best.strategy,
+            alternatives=alternatives,
+            metadata=metadata,
+        )
+
+    def _search_match(
+        self, request: AlignmentRequest, *, global_fallback: bool = True
+    ) -> SyncMatch:
         query = normalize_text(request.text)
         sources, speaker_filtered = self._eligible_sources(request)
 
@@ -944,6 +2118,7 @@ class SyncMatcher:
             return base
 
         if len(query) < 2 or not sources:
+            reason = "query_too_short" if len(query) < 2 else "no_eligible_source"
             return SyncMatch(
                 segment_id=request.segment_id,
                 query_text=request.text,
@@ -951,20 +2126,22 @@ class SyncMatcher:
                 approximate_timecode=str(request.approximate_timecode or ""),
                 status="not_found",
                 strategy="insufficient_input",
-                metadata=_metadata({}),
+                metadata=_metadata({"unmatched_reason": reason}),
             )
 
-        local: list[_Candidate] = []
+        profile = _QueryProfile(query)
+        needed = max(2, self.config.max_alternatives + 1)
+        searcher = _BestFirstSearch(self.sources, self.config, needed)
         local_counts: dict[str, int] = {}
         local_word_ranges: dict[str, tuple[float, float]] = {}
         has_approx = request.approximate_timecode not in (None, "")
-        for source in sources:
+        for order, source in enumerate(sources):
             approx = _approx_for_source(request, source)
             window = self.config.search_window_sec if approx is not None else None
-            source_candidates = _search_one(
+            prepared = _prepare_search(
                 source,
                 self.indexes[source.id],
-                query,
+                profile,
                 approx,
                 window,
                 "near_timecode" if approx is not None else "full_transcript",
@@ -973,49 +2150,62 @@ class SyncMatcher:
                     _MAX_LOCAL_CANDIDATE_STARTS if approx is not None else _MAX_CANDIDATE_STARTS
                 ),
             )
-            local.extend(source_candidates)
-            local_counts[source.id] = len(source_candidates)
+            # Every start yields exactly one candidate.
+            local_counts[source.id] = len(prepared[1]) if prepared else 0
+            if prepared:
+                searcher.add(1, order, *prepared)
             if approx is not None and window is not None:
                 guide_approx = approx - source.guide_offset_sec
                 local_word_ranges[source.id] = (
                     guide_approx - window,
                     guide_approx + window,
                 )
-        candidates = [
-            item
-            for item in _deduplicate(local)
-            if _has_usable_range(item, self.sources[item.source_id], self.config)
-        ]
 
-        if has_approx and (
-            not candidates or candidates[0].confidence < self.config.fallback_trigger
-        ):
-            fallback: list[_Candidate] = []
-            for source in sources:
+        needs_fallback = False
+        if has_approx and global_fallback:
+            # Whether the global fallback runs depends only on the best local
+            # candidate, so score locally until that is known.
+            trigger = self.config.fallback_trigger
+
+            def fallback_decided(ranked: list[_Candidate], unscored: float) -> bool:
+                nonlocal needs_fallback
+                if ranked and ranked[0].confidence > unscored:
+                    needs_fallback = ranked[0].confidence < trigger
+                    return True
+                if unscored < trigger:
+                    needs_fallback = not ranked or ranked[0].confidence < trigger
+                    return True
+                return False
+
+            searcher.run(1, fallback_decided)
+            if not searcher.unscored_bound >= 0:
+                fallback_decided(searcher.ranked(1), -1.0)
+
+        if needs_fallback:
+            for order, source in enumerate(sources):
                 remaining_starts = max(
                     0,
                     _MAX_CANDIDATE_STARTS - local_counts.get(source.id, 0),
                 )
-                fallback.extend(
-                    _search_one(
-                        source,
-                        self.indexes[source.id],
-                        query,
-                        None,
-                        None,
-                        "fallback_full",
-                        self.timed_tokens[source.id],
-                        max_starts=remaining_starts,
-                        exclude_word_time_range=local_word_ranges.get(source.id),
-                    )
+                prepared = _prepare_search(
+                    source,
+                    self.indexes[source.id],
+                    profile,
+                    None,
+                    None,
+                    "fallback_full",
+                    self.timed_tokens[source.id],
+                    max_starts=remaining_starts,
+                    exclude_word_time_range=local_word_ranges.get(source.id),
                 )
-            candidates = [
-                item
-                for item in _deduplicate([*candidates, *fallback])
-                if _has_usable_range(item, self.sources[item.source_id], self.config)
-            ]
+                if prepared:
+                    searcher.add(2, order, *prepared)
+        phase = 2 if needs_fallback else 1
+        searcher.run(phase, searcher.enough)
+        candidates = searcher.ranked(phase)
 
         if not candidates or candidates[0].confidence < self.config.review_threshold:
+            reason = "no_candidate" if not candidates else "below_review_threshold"
             alternatives: list[SyncAlternative] = []
             for item in candidates[: self.config.max_alternatives]:
                 item_in, item_out = _padded_range(item, self.sources[item.source_id], self.config)
@@ -1037,7 +2227,7 @@ class SyncMatcher:
                 status="not_found",
                 strategy=candidates[0].strategy if candidates else "no_candidates",
                 alternatives=alternatives,
-                metadata=_metadata({}),
+                metadata=_metadata({"unmatched_reason": reason}),
             )
 
         best = candidates[0]
@@ -1048,14 +2238,51 @@ class SyncMatcher:
         # Negations and changed numbers can flip the meaning of an otherwise
         # highly similar sentence; such matches must never be auto-assembled.
         semantic_flags = _semantic_gate_flags(request.text, best.text)
+        # Words glued across a long silence (e.g. two halves of the phrase
+        # minutes apart) score highly but are not a continuous quote.
+        # A single word that lasts longer than the same threshold is just as
+        # impossible and hides a pause: interpolated cloud timestamps spread a
+        # segment evenly over words (gap is always ~0), and Whisper may stretch
+        # a word's end over the silence after it.  Applied to every precision.
+        gap_flags = (
+            ["large_time_gap"]
+            if best.max_gap_sec > self.config.max_internal_gap_sec
+            or best.max_word_duration_sec > self.config.max_internal_gap_sec
+            else []
+        )
+        # Text similarity (confidence) says nothing about how trustworthy the word
+        # boundaries are: segment-spread (interpolated) cloud times that no local
+        # retiming refined can be seconds off even for an exact quote.
+        timestamp_precision = str(
+            self.indexes[best.source_id].metadata.get("timestamp_precision") or ""
+        )
+        timing_flags = _timing_gate_flags(self.indexes[best.source_id])
+        # Text similarity also says nothing about whether the range is physically
+        # plausible (collapsed word times) or complete (cut short vs the local transcript).
+        rate_flags = self._rate_flags(best)
+        local_flags, local_metadata, local_alternative, local_range = self._local_consistency(
+            request, best
+        )
+        plausibility_flags = [*rate_flags, *local_flags]
         # A strong global fallback is useful, but its disagreement with the
         # supplied timecode must remain visible to an editor.
-        auto = (
+        text_auto = (
             best.confidence >= self.config.auto_threshold
             and not ambiguous
             and best.strategy != "fallback_full"
             and not semantic_flags
+            and not gap_flags
         )
+        auto = text_auto and not timing_flags and not plausibility_flags
+        if local_range is not None:
+            # The cloud range is demonstrably wrong (collapsed/shifted/truncated) but the
+            # local transcript holds the whole query unambiguously.  The cloud text still
+            # has to agree (auto_threshold, no semantic flags): two independent
+            # transcripts confirm the words and the word-level local times give the range.
+            # Cloud ambiguity is ignored on purpose (duplicated cloud text is typical for
+            # a broken cloud range).  Local-only discoveries stay review-only
+            # (``local_fallback_auto``); this is a correction of an existing cloud match.
+            auto = best.confidence >= self.config.auto_threshold and not semantic_flags
         status: MatchStatus = "auto_matched" if auto else "needs_review"
         alternatives = []
         for item in candidates[1 : 1 + self.config.max_alternatives]:
@@ -1069,7 +2296,35 @@ class SyncMatcher:
                     item.text,
                 )
             )
+        if local_alternative is not None and self.config.max_alternatives > 0:
+            alternatives = _merge_alternatives(
+                [local_alternative],
+                alternatives,
+                limit=self.config.max_alternatives,
+            )
         source_in, source_out = _padded_range(best, self.sources[best.source_id], self.config)
+        if local_range is not None:
+            return self._corrected_match(
+                request,
+                best,
+                local_range,
+                status=status,
+                cloud_range=(source_in, source_out),
+                cloud_flags=[*plausibility_flags],
+                cloud_timing_flags=timing_flags,
+                alternatives=alternatives,
+                speaker_filtered=speaker_filtered,
+            )
+        timing_metadata: dict[str, object] = {
+            "timing_reliable": not timing_flags and not rate_flags,
+            "timing_flags": timing_flags,
+        }
+        if text_auto and timing_flags:
+            timing_metadata["review_reason"] = timing_flags[0]
+        if plausibility_flags:
+            timing_metadata.setdefault("review_reason", plausibility_flags[0])
+            timing_metadata["plausibility_flags"] = plausibility_flags
+            timing_metadata.update(local_metadata)
         return SyncMatch(
             segment_id=request.segment_id,
             query_text=request.text,
@@ -1088,6 +2343,12 @@ class SyncMatcher:
                     "ambiguous": ambiguous,
                     "timecode_mode": request.timecode_mode,
                     "semantic_flags": semantic_flags,
+                    "gap_flags": gap_flags,
+                    "max_internal_gap_sec": round(best.max_gap_sec, 4),
+                    "max_word_duration_sec": round(best.max_word_duration_sec, 4),
+                    "max_internal_gap_threshold_sec": self.config.max_internal_gap_sec,
+                    "timestamp_precision": timestamp_precision,
+                    **timing_metadata,
                     "speech_in_sec": round(best.start, 4),
                     "speech_out_sec": round(best.end, 4),
                     "head_padding_sec": self.config.head_padding_sec,

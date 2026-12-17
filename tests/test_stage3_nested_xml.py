@@ -161,6 +161,40 @@ def test_life_block_is_exported_as_graphic_placeholder_without_audio() -> None:
     assert life.findtext("end") == "500"
 
 
+def test_assigned_life_is_exported_as_nested_source_clip() -> None:
+    timeline = _timeline()
+    timeline.segments.append(
+        TimelineSegment(
+            id="life1",
+            type="life",
+            text="А на море белый песок",
+            duration_sec=4,
+            start_sec=10,
+            block_uid="life-block",
+            speaker="ЛАЙФ",
+            source_id="свиблова",
+            source_in_sec=20,
+            source_out_sec=24,
+            speech_in_sec=20,
+            speech_out_sec=24,
+            match_status="confirmed",
+            placeholder_path="/tmp/life-card.png",
+        )
+    )
+
+    root = _root(build_nested_xml(timeline, _catalog()))
+    source = root.find("./project/children/bin/children/sequence")
+    final = root.find("./project/children/sequence")
+    assert source is not None and final is not None
+    life = final.findall("./media/video/track/clipitem")[-1]
+    assert life.find("sequence").get("id") == source.get("id")
+    assert life.findtext("start") == "250"
+    assert life.findtext("end") == "350"
+    assert life.findtext("in") == "500"
+    assert life.findtext("out") == "600"
+    assert len(final.findall("./media/audio/track/clipitem/sequence")) == 2
+
+
 def test_same_media_path_creates_only_one_source_sequence() -> None:
     timeline = _timeline()
     second = TimelineSegment(
@@ -295,3 +329,205 @@ def test_audio_only_source_requires_placeholder_card() -> None:
 
     with pytest.raises(ValueError, match="has no placeholder card"):
         build_nested_xml(_timeline(), catalog)
+
+
+def _all_reasons_timeline() -> FullTimeline:
+    def snh(seg_id: str, start: float, **extra) -> TimelineSegment:
+        return TimelineSegment(
+            id=seg_id,
+            type="snh",
+            text=seg_id,
+            duration_sec=2,
+            start_sec=start,
+            placeholder_path="/tmp/card.png",
+            **extra,
+        )
+
+    matched = {
+        "match_status": "confirmed",
+        "source_id": "v1",
+        "source_in_sec": 1,
+        "source_out_sec": 3,
+    }
+    return FullTimeline(
+        project="P",
+        fps=25,
+        segments=[
+            snh("ready", 0, **matched),
+            snh("no_speaker", 2, match_status="not_found", unmatched_reason="no_eligible_source"),
+            snh(
+                "no_file",
+                4,
+                match_status="not_found",
+                unmatched_reason="no_eligible_source",
+                speaker="Смольников",
+            ),
+            snh("asr_failed", 6, match_status="not_found", unmatched_reason="asr_failed"),
+            snh("not_found", 8, match_status="not_found"),
+            snh("needs_review", 10, match_status="needs_review"),
+            snh(
+                "unmapped",
+                12,
+                match_status="auto_matched",
+                source_id="ghost",
+                source_in_sec=1,
+                source_out_sec=3,
+            ),
+            TimelineSegment(
+                id="life1",
+                type="life",
+                text="life",
+                duration_sec=3,
+                start_sec=14,
+                placeholder_path="/tmp/life.png",
+            ),
+            TimelineSegment(
+                id="zk_ok", type="zk", text="zk", duration_sec=2, start_sec=17, wav_path="/a.wav"
+            ),
+            TimelineSegment(id="zk_missing", type="zk", text="zk", duration_sec=2, start_sec=19),
+        ],
+    )
+
+
+def test_placeholder_clips_match_assembly_plan_for_every_reason() -> None:
+    from stage2.assembly_plan import build_assembly_plan
+
+    timeline = _all_reasons_timeline()
+    catalog = {"v1": {"path": "/m/v1.mp4", "duration": 100, "fps": 25}}
+    plan = build_assembly_plan(timeline, media_mapping={"v1"})
+    by_reason = plan["summary"]["placeholders"]["by_reason"]
+    assert set(by_reason) == {
+        "no_speaker",
+        "no_file",
+        "asr_failed",
+        "not_found",
+        "needs_review",
+        "unmapped_source",
+        "life_unassigned",
+        "missing_wav",
+    }
+
+    root = _root(build_nested_xml(timeline, catalog, plan=plan))
+    final = root.find("./project/children/sequence")
+    assert final is not None
+    clips = final.findall("./media/video/track/clipitem")
+    placeholders = [c for c in clips if c.get("id", "").endswith("-placeholder")]
+    duration = sum((int(c.findtext("end")) - int(c.findtext("start"))) / 25 for c in placeholders)
+
+    summary = plan["summary"]["placeholders"]
+    assert len(placeholders) == summary["segments"] == 7
+    assert duration == pytest.approx(summary["duration_sec"])
+    assert len(clips) - len(placeholders) == 1  # the one ready nested clip
+    # zk with a wav is a voiceover; missing_wav yields neither a clip nor a placeholder
+    assert len(final.findall("./media/audio/track")[1].findall("clipitem")) == 1
+    assert by_reason["missing_wav"]["segments"] == 1
+
+
+def test_nested_xml_without_plan_builds_it_from_timeline() -> None:
+    timeline = _all_reasons_timeline()
+    catalog = {
+        "v1": {"path": "/m/v1.mp4", "duration": 100, "fps": 25},
+        "ghost": {"path": "/m/ghost.mp4", "duration": 100, "fps": 25},
+    }
+    # without a media mapping every catalogued source counts as mapped
+    root = _root(build_nested_xml(timeline, catalog))
+    final = root.find("./project/children/sequence")
+    assert final is not None
+    clips = final.findall("./media/video/track/clipitem")
+    assert len([c for c in clips if c.get("id", "").endswith("-placeholder")]) == 6
+
+
+def test_placeholder_without_placeholder_path_is_rejected_with_segment_id() -> None:
+    timeline = _timeline()
+    timeline.segments[2].placeholder_path = ""
+
+    with pytest.raises(ValueError, match="snh2.*placeholder_path"):
+        build_nested_xml(timeline, _catalog())
+
+
+def test_ready_item_without_catalog_entry_is_rejected_with_segment_id() -> None:
+    timeline = _timeline()
+    plan = {
+        "items": [
+            {"order": 0, "segment_id": "snh1", "status": "ready"},
+            {"order": 1, "segment_id": "zk1", "status": "ready"},
+            {"order": 2, "segment_id": "snh2", "status": "ready"},
+        ]
+    }
+
+    with pytest.raises(ValueError, match="snh2.*catalog"):
+        build_nested_xml(timeline, _catalog(), plan=plan)
+
+
+def _rec(seg_id: str, start: float, dur: float, s_in: float, s_out: float) -> TimelineSegment:
+    return TimelineSegment(
+        id=seg_id,
+        type="zk",
+        text=f"text {seg_id}",
+        duration_sec=dur,
+        start_sec=start,
+        voiceover_kind="recorded",
+        wav_path="/rec/Закадр.wav",
+        source_id="rec1",
+        source_in_sec=s_in,
+        source_out_sec=s_out,
+        audio_source_duration_sec=120.0,
+        audio_source_sha256="abc",
+    )
+
+
+def _tts(seg_id: str, start: float, dur: float) -> TimelineSegment:
+    return TimelineSegment(
+        id=seg_id,
+        type="zk",
+        text="t",
+        duration_sec=dur,
+        start_sec=start,
+        wav_path=f"/tmp/{seg_id}.wav",
+    )
+
+
+def _vo_clips(segments: list[TimelineSegment]) -> tuple[ET.Element, list[ET.Element]]:
+    xml = build_nested_xml(FullTimeline(project="P", fps=25, segments=segments), {})
+    root = _root(xml)
+    final = root.find("./project/children/sequence")
+    assert final is not None
+    return root, final.findall("./media/audio/track[2]/clipitem")
+
+
+def test_recorded_voiceover_shares_one_full_file_and_uses_source_range() -> None:
+    root, (first, second) = _vo_clips([_rec("zk1", 0, 5, 10, 15), _rec("zk2", 5, 7, 40, 47)])
+    assert [first.findtext("start"), first.findtext("end")] == ["0", "125"]
+    assert [second.findtext("start"), second.findtext("end")] == ["125", "300"]
+    assert [first.findtext("in"), first.findtext("out")] == ["250", "375"]
+    assert [second.findtext("in"), second.findtext("out")] == ["1000", "1175"]
+    assert first.get("id") != second.get("id")
+    full = first.find("file")
+    assert full.findtext("duration") == "3000"
+    assert full.findtext("pathurl") == "file:///rec/%D0%97%D0%B0%D0%BA%D0%B0%D0%B4%D1%80.wav"
+    ref = second.find("file")
+    assert ref.get("id") == full.get("id")
+    assert list(ref) == []
+    ids = [e.get("id") for e in root.iter() if e.get("id")]
+    assert len(ids) - len(set(ids)) == 1  # only the shared file id repeats (a reference)
+
+
+def test_mixed_recorded_and_tts_voiceover_on_one_track() -> None:
+    root, (one, two, three) = _vo_clips(
+        [_rec("zk1", 0, 5, 10, 15), _tts("zk2", 5, 2), _rec("zk3", 7, 7, 40, 47)]
+    )
+    assert (two.findtext("in"), two.findtext("out")) == ("0", "50")
+    assert two.findtext("file/duration") == "50"
+    assert two.find("file").get("id") != one.find("file").get("id")
+    assert three.find("file").get("id") == one.find("file").get("id")
+    assert len({c.get("id") for c in (one, two, three)}) == 3
+
+
+def test_tts_voiceover_keeps_legacy_ids_and_ranges() -> None:
+    _, clips = _vo_clips([_tts("zk1", 0, 2), _tts("zk2", 2, 3)])
+    assert [c.get("id") for c in clips] == ["clip-final-1-zk", "clip-final-2-zk"]
+    assert [c.find("file").get("id") for c in clips] == [
+        "file-clip-final-1-zk",
+        "file-clip-final-2-zk",
+    ]
+    assert [(c.findtext("in"), c.findtext("out")) for c in clips] == [("0", "50"), ("0", "75")]

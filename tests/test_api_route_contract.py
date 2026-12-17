@@ -43,10 +43,24 @@ def test_public_route_and_http_method_contract() -> None:
         "/stage1/normalization/confirm": {"POST"},
         "/stage1/normalization/confirm/preview": {"POST"},
         "/stage1/normalization/generate": {"POST"},
+        "/stage1/normalization/history": {"GET"},
+        "/stage1/normalization/history/<name>/diff": {"GET"},
+        "/stage1/normalization/history/<name>/restore": {"POST"},
         "/stage1/normalization/memory": {"GET", "POST"},
         "/stage1/normalization/memory/<int:rule_id>": {"DELETE", "PATCH"},
         "/stage1/normalization/reset": {"POST"},
         "/stage1/openrouter-usage": {"GET"},
+        "/stage1/recorded-voiceover": {"GET"},
+        "/stage1/recorded-voiceover/apply": {"POST"},
+        "/stage1/recorded-voiceover/audio": {"GET"},
+        "/stage1/recorded-voiceover/blocks/<block_uid>/voice-source": {"PATCH"},
+        "/stage1/recorded-voiceover/jobs/<job_id>": {"GET"},
+        "/stage1/recorded-voiceover/jobs/<job_id>/cancel": {"POST"},
+        "/stage1/recorded-voiceover/jobs/start": {"POST"},
+        "/stage1/recorded-voiceover/ranges/<block_uid>": {"PATCH"},
+        "/stage1/recorded-voiceover/ranges/confirm-all": {"POST"},
+        "/stage1/recorded-voiceover/scan": {"POST"},
+        "/stage1/recorded-voiceover/source": {"POST"},
         "/stage1/status": {"GET"},
         "/stage1/tts": {"POST"},
         "/stage1/tts/clear": {"POST"},
@@ -59,7 +73,10 @@ def test_public_route_and_http_method_contract() -> None:
         "/stage2/build": {"POST"},
         "/stage2/export/xml": {"GET"},
         "/stage2/final-review/start": {"POST"},
+        "/stage2/final-review/estimate": {"POST"},
+        "/stage2/final-review/latest": {"GET"},
         "/stage2/final-review/jobs/<job_id>": {"GET"},
+        "/stage2/final-review/jobs/<job_id>/cancel": {"POST"},
         "/stage2/final-review/jobs/<job_id>/apply": {"POST"},
         "/stage2/sync-jobs/<job_id>": {"GET"},
         "/stage2/sync-jobs/<job_id>/cancel": {"POST"},
@@ -69,8 +86,14 @@ def test_public_route_and_http_method_contract() -> None:
         "/stage2/sync-matches/<block_uid>": {"PATCH"},
         "/stage2/sync-sources": {"DELETE", "GET", "POST"},
         "/stage2/sync-sources/<source_id>/audio": {"GET", "PUT"},
+        "/stage2/sync-sources/<source_id>/transcript-docx": {"GET", "POST"},
         "/stage2/sync-sources/<source_id>/words": {"PUT"},
         "/stage2/timeline": {"GET"},
+        "/stage2/translated-sync/match": {"POST"},
+        "/stage2/translated-sync/<segment_id>/audio": {"GET", "PATCH"},
+        "/stage2/translated-sync/<segment_id>/audio-file": {"GET"},
+        "/stage2/translated-sync/<segment_id>/recording": {"POST"},
+        "/stage2/translated-sync/<segment_id>/tts": {"POST"},
         "/stage3/media/scan": {"POST"},
         "/stage3/timeline/prepare": {"POST"},
         "/stage3/jobs/scan/start": {"POST"},
@@ -78,6 +101,9 @@ def test_public_route_and_http_method_contract() -> None:
         "/stage3/jobs/<job_id>": {"GET"},
         "/stage3/jobs/status": {"GET"},
         "/stage3/export/xml": {"GET"},
+        "/stage3/plan": {"GET"},
+        "/stage3/status": {"GET"},
+        "/stage3/builds": {"GET"},
         "/stage4/revisions": {"GET"},
         "/stage4/inbox": {"GET"},
         "/stage4/revisions/import": {"POST"},
@@ -186,6 +212,13 @@ def test_empty_stage_responses_keep_public_envelopes(client) -> None:
             "matched": 0,
             "review": 0,
             "unmatched": 0,
+            "no_source": 0,
+            "no_speaker": 0,
+            "no_file": 0,
+            "asr_failed": 0,
+            "life_assigned": 0,
+            "stale_confirmations": [],
+            "stale_life_assignments": [],
         },
     }
 
@@ -334,6 +367,7 @@ def test_job_registries_are_visible_from_api_and_stage4_routes_in_priority_order
         "нормализации",
         "сопоставления СНХ",
         "финальной проверки",
+        "распознавания закадра",
         "подготовки Stage 3",
     ]
 
@@ -421,3 +455,40 @@ def test_missing_timeline_error_contract(client) -> None:
         "ok": False,
         "error": "full_timeline.json not found — run Build first",
     }
+
+
+def _load_route_generator():
+    import importlib.machinery
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[1] / "scripts" / "gen-api-routes"
+    loader = importlib.machinery.SourceFileLoader("gen_api_routes", str(path))
+    spec = importlib.util.spec_from_loader("gen_api_routes", loader)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def test_api_document_routes_block_matches_generator() -> None:
+    generator = _load_route_generator()
+    readme = (Path(__file__).resolve().parents[1] / "docs" / "API.md").read_text(encoding="utf-8")
+
+    assert generator.BEGIN in readme and generator.END in readme
+    start = readme.index(generator.BEGIN)
+    end = readme.index(generator.END) + len(generator.END)
+    assert readme[start:end] == generator.render_block(), (
+        "docs/API.md API routes block drifted; run scripts/gen-api-routes --write"
+    )
+    assert generator.main(["--check"]) == 0
+
+
+def test_route_generator_lists_every_route_sorted() -> None:
+    generator = _load_route_generator()
+    table = generator.render_table()
+    paths = [line.split("|")[2].strip().strip("`") for line in table.splitlines()[2:]]
+
+    assert paths == sorted(paths)
+    expected = {rule.rule for rule in api.app.url_map.iter_rules() if rule.endpoint != "static"}
+    assert set(paths) == expected
+    assert "/static/<path:filename>" not in paths

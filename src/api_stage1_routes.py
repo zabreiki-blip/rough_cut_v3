@@ -1,11 +1,23 @@
 from __future__ import annotations
 
 from functools import wraps
+import os
+from pathlib import Path
 from types import ModuleType
 
 from flask import Flask, jsonify, request
 
-from stage1.normalizer import invalidate_video_cue_seed_cache
+from cost_budget import CostBudget, CostBudgetExceeded
+from stage1.normalization_models import NormalizedScenario
+from stage1.normalizer import (
+    _prepared_projection,
+    diff_normalization_snapshot,
+    list_normalization_history,
+    prepare_normalization_for_confirmation,
+    restore_normalization_snapshot,
+    invalidate_video_cue_seed_cache,
+    validate_for_confirmation_detailed,
+)
 
 
 def _resolve_tts_direction(services: ModuleType, payload: dict, provider: str | None):
@@ -32,8 +44,26 @@ def _revision_speaker_dir(
     one-off operation.  The UI's historical default (``speaker/``) is
     redirected so V2 never publishes positional aliases into V1's folder.
     """
-    requested = services._abs_path(payload.get("speaker_dir", ""), paths["speaker"], paths["root"])
-    if requested.resolve() == paths["speaker"].resolve():
+    speaker_value = payload.get("speaker_dir", "")
+    host_projects_root = os.getenv("ROUGH_CUT_HOST_PROJECTS_ROOT", "").strip()
+    if speaker_value and host_projects_root:
+        try:
+            relative = Path(speaker_value).relative_to(
+                Path(host_projects_root) / paths["root"].name
+            )
+        except ValueError:
+            pass
+        else:
+            speaker_value = str(paths["root"] / relative)
+    requested = services._abs_path(speaker_value, paths["speaker"], paths["root"])
+    # A restored TTS job may still supply the previous revision's alias dir.
+    # Its prepared scenario is current, so writing there would leave the
+    # active revision incomplete and make its asset manifest inconsistent.
+    revisions_root = (paths["speaker"] / "revisions").resolve()
+    if (
+        requested.resolve() == paths["speaker"].resolve()
+        or requested.resolve().parent == revisions_root
+    ):
         return services._revision_speaker_dir(paths, revision_id)
     return requested
 
@@ -57,6 +87,8 @@ def _stage1_analyze(services: ModuleType):
     raw_default = paths["raw"]
 
     try:
+        # One budget per request; invalid configuration fails closed (400) before any call.
+        budget = CostBudget.for_llm_tts(os.environ)
         input_path = services._abs_path(
             payload.get("input_path", input_default),
             services.ROOT_DIR / input_default,
@@ -80,7 +112,10 @@ def _stage1_analyze(services: ModuleType):
             usage_callback=services._make_openrouter_usage_callback(
                 project, stage="normalization", operation="legacy_analyze"
             ),
+            budget=budget,
         )
+    except CostBudgetExceeded as exc:
+        return services._json_error(str(exc), 409)
     except ValueError as exc:
         return services._json_error(str(exc), 400)
     except FileNotFoundError as exc:
@@ -158,7 +193,7 @@ def _stage1_normalization_job_get(services: ModuleType, job_id: str):
             job = persisted
     if job is None:
         return services._json_error("normalization job not found", 404)
-    return jsonify({"ok": True, "result": job})
+    return jsonify({"ok": True, "result": _normalization_job_with_validation(job)})
 
 
 def _stage1_normalization_job_status(services: ModuleType):
@@ -177,7 +212,15 @@ def _stage1_normalization_job_status(services: ModuleType):
         if candidates
         else services._load_persisted_normalization_job(project)
     )
-    return jsonify({"ok": True, "result": latest or {}})
+    return jsonify({"ok": True, "result": _normalization_job_with_validation(latest or {})})
+
+
+def _normalization_job_with_validation(job: dict) -> dict:
+    """Add draft validation to a completed job's response without persisting it."""
+    result = job.get("result")
+    if job.get("status") != "completed" or not isinstance(result, dict):
+        return job
+    return {**job, "result": _normalization_with_validation(result)}
 
 
 def _stage1_openrouter_usage(services: ModuleType):
@@ -196,6 +239,7 @@ def _stage1_openrouter_usage(services: ModuleType):
 def _stage1_normalization_generate(services: ModuleType):
     payload = request.get_json(silent=True) or {}
     try:
+        budget = CostBudget.for_llm_tts(os.environ)
         project = services._resolve_project_name(payload.get("project"))
         paths = services._ensure_project(project)
         input_files = services._discover_input_files(paths["input"], project)
@@ -216,7 +260,9 @@ def _stage1_normalization_generate(services: ModuleType):
             usage_callback=services._make_openrouter_usage_callback(
                 project, stage="normalization", operation="normalize"
             ),
+            budget=budget,
         )
+        result = _normalization_with_validation(result)
     except Exception as exc:
         return services._normalization_exception(exc)
     return jsonify({"ok": True, "project": project, "result": result})
@@ -235,7 +281,7 @@ def _stage1_normalization_get(services: ModuleType):
                 paths["normalized"],
                 source_path=source_path,
             )
-        result = services.load_normalization(paths["normalized"])
+        result = _normalization_with_validation(services.load_normalization(paths["normalized"]))
     except Exception as exc:
         return services._normalization_exception(exc)
     return jsonify({"ok": True, "project": project, "result": result})
@@ -254,6 +300,7 @@ def _stage1_normalization_save(services: ModuleType):
         result = services.save_normalization(
             paths["normalized"], document, expected_revision=expected_revision
         )
+        result = _normalization_with_validation(result)
     except Exception as exc:
         return services._normalization_exception(exc)
     return jsonify({"ok": True, "project": project, "result": result})
@@ -306,6 +353,46 @@ def _stage1_normalization_confirm(services: ModuleType):
     return jsonify({"ok": True, "project": project, "result": result})
 
 
+def _stage1_normalization_history(services: ModuleType):
+    try:
+        project = services._resolve_project_name(request.args.get("project"))
+        paths = services._ensure_project(project)
+        # ``path`` is a server filesystem location; the UI addresses snapshots by name only.
+        history = [
+            {key: value for key, value in item.items() if key != "path"}
+            for item in list_normalization_history(paths["normalized"])
+        ]
+    except Exception as exc:
+        return services._normalization_exception(exc)
+    return jsonify({"ok": True, "project": project, "history": history})
+
+
+def _stage1_normalization_history_diff(services: ModuleType, name: str):
+    try:
+        project = services._resolve_project_name(request.args.get("project"))
+        paths = services._ensure_project(project)
+        result = diff_normalization_snapshot(paths["normalized"], name)
+    except Exception as exc:
+        return services._normalization_exception(exc)
+    return jsonify({"ok": True, "project": project, "result": result})
+
+
+def _stage1_normalization_history_restore(services: ModuleType, name: str):
+    payload = request.get_json(silent=True) or {}
+    try:
+        project = services._resolve_project_name(payload.get("project"))
+        paths = services._ensure_project(project)
+        revision_value = payload.get("expected_revision", payload.get("revision"))
+        if revision_value is None:
+            return services._json_error("expected_revision is required", 400)
+        result = restore_normalization_snapshot(
+            paths["normalized"], name, expected_revision=int(revision_value)
+        )
+    except Exception as exc:
+        return services._normalization_exception(exc)
+    return jsonify({"ok": True, "project": project, "result": result})
+
+
 def _stage1_normalization_learning_preview(services: ModuleType):
     payload = request.get_json(silent=True) or {}
     try:
@@ -328,9 +415,46 @@ def _stage1_normalization_learning_preview(services: ModuleType):
             "result": {
                 "revision": int(revision_value),
                 "candidates": candidates,
+                **_confirmation_preview(services.load_normalization(paths["normalized"])),
             },
         }
     )
+
+
+def _confirmation_preview_scenario(document: dict) -> NormalizedScenario:
+    scenario = NormalizedScenario.from_dict(document)
+    prepare_normalization_for_confirmation(scenario)
+    return scenario
+
+
+def _confirmation_preview(document: dict) -> dict:
+    """Read-only view of what confirming the current draft would do.
+
+    ``validation`` is the detailed confirmation check
+    (``{code, uid, order, message, severity}``); ``tts_preview`` lists the blocks
+    that would be voiced after automatic splice-marker cleanup on confirmation.
+    """
+    scenario = _confirmation_preview_scenario(document)
+    orders = {block.uid: block.order for block in scenario.blocks}
+    return {
+        "validation": validate_for_confirmation_detailed(scenario),
+        "tts_preview": [
+            {
+                "uid": item["block_uid"],
+                "order": orders.get(item["block_uid"], 0),
+                "text_for_tts": item["text_for_tts"],
+            }
+            for item in _prepared_projection(scenario)["items"]
+        ],
+    }
+
+
+def _normalization_with_validation(document: dict) -> dict:
+    """Add current confirmation issues to a response without changing stored data."""
+    return {
+        **document,
+        "validation": validate_for_confirmation_detailed(_confirmation_preview_scenario(document)),
+    }
 
 
 def _stage1_normalization_memory_get(services: ModuleType):
@@ -461,6 +585,7 @@ def _stage1_tts(services: ModuleType):
     if not services._reserve_tts_project(project):
         return services._json_error(f"TTS already active for project {project}", 409)
     try:
+        budget = CostBudget.for_llm_tts(os.environ)
         prepared_path = services._confirmed_prepared_path(payload, paths)
         speaker_dir = _revision_speaker_dir(
             services,
@@ -485,8 +610,11 @@ def _stage1_tts(services: ModuleType):
             ),
             tts_model=tts_model,
             tts_style=tts_style,
+            budget=budget,
         )
         services._save_voiceover_revision_assets(project, result)
+    except CostBudgetExceeded as exc:
+        return services._json_error(str(exc), 409)
     except ValueError as exc:
         return services._json_error(str(exc), 400)
     except FileNotFoundError as exc:
@@ -507,6 +635,16 @@ def _stage1_tts_job_start(services: ModuleType):
     except ValueError as exc:
         return services._json_error(str(exc), 400)
 
+    # Revision activation takes the same lock.  Holding it from the
+    # confirmation check until the project is reserved guarantees that the
+    # prepared scenario, its revision id and the revision speaker dir are all
+    # resolved from one state; once reserved, activation is refused while the
+    # job is active.
+    with services._project_transition_lock(project):
+        return _stage1_tts_job_start_locked(services, payload, project)
+
+
+def _stage1_tts_job_start_locked(services: ModuleType, payload: dict, project: str):
     paths = services._ensure_project(project)
     gate = services._normalization_required(project)
     if gate:
@@ -536,12 +674,8 @@ def _stage1_tts_job_start(services: ModuleType):
 
     try:
         prepared_path = services._confirmed_prepared_path(payload, paths)
-        speaker_dir = _revision_speaker_dir(
-            services,
-            payload,
-            paths,
-            services._read_json_safe(prepared_path).get("scenario_revision_id"),
-        )
+        revision_id = str(services._read_json_safe(prepared_path).get("scenario_revision_id") or "")
+        speaker_dir = _revision_speaker_dir(services, payload, paths, revision_id)
     except ValueError as exc:
         return services._json_error(str(exc), 400)
 
@@ -574,6 +708,7 @@ def _stage1_tts_job_start(services: ModuleType):
                 "speed": speed,
                 "tts_model": tts_model,
                 "tts_style": tts_style,
+                "expected_revision_id": revision_id,
             },
             daemon=True,
         )
@@ -751,6 +886,7 @@ def _stage1_tts_phrase(services: ModuleType):
     if not services._reserve_tts_project(project):
         return services._json_error(f"TTS already active for project {project}", 409)
     try:
+        budget = CostBudget.for_llm_tts(os.environ)
         normalized = services._read_json_safe(paths["normalized"])
         speaker_dir = _revision_speaker_dir(
             services, payload, paths, normalized.get("scenario_revision_id")
@@ -769,7 +905,10 @@ def _stage1_tts_phrase(services: ModuleType):
             ),
             tts_model=tts_model,
             tts_style=tts_style,
+            budget=budget,
         )
+    except CostBudgetExceeded as exc:
+        return services._json_error(str(exc), 409)
     except ValueError as exc:
         return services._json_error(str(exc), 400)
     except FileNotFoundError as exc:
@@ -901,6 +1040,19 @@ def register_stage1_routes(app: Flask, services: ModuleType) -> None:
     @serialize_project_mutation
     def stage1_normalization_confirm():
         return _stage1_normalization_confirm(services)
+
+    @app.get("/stage1/normalization/history")
+    def stage1_normalization_history():
+        return _stage1_normalization_history(services)
+
+    @app.get("/stage1/normalization/history/<name>/diff")
+    def stage1_normalization_history_diff(name: str):
+        return _stage1_normalization_history_diff(services, name)
+
+    @app.post("/stage1/normalization/history/<name>/restore")
+    @serialize_project_mutation
+    def stage1_normalization_history_restore(name: str):
+        return _stage1_normalization_history_restore(services, name)
 
     @app.post("/stage1/normalization/confirm/preview")
     def stage1_normalization_learning_preview():

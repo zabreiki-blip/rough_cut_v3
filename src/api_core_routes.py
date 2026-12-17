@@ -5,9 +5,16 @@ from pathlib import Path
 import shutil
 from types import ModuleType
 from typing import Any
+import unicodedata
 
 from flask import Flask, abort, jsonify, render_template, request, send_from_directory
 
+from stage1.config import DEFAULT_OPENROUTER_TTS_MODEL
+from stage1.tts_models import (
+    OPENROUTER_TTS_MODEL_ALIASES,
+    OPENROUTER_TTS_MODELS,
+    normalize_openrouter_tts_model,
+)
 from stage2.cloud_asr import CloudAudioAsrAdapter
 from stage2.whisper_runner import available_backends
 
@@ -218,7 +225,7 @@ def _check_tts_provider(settings: Any) -> dict[str, str]:
                 item_id="tts_provider",
                 label=label,
                 status="ok",
-                detail="Провайдер openrouter: ключ задан.",
+                detail="Провайдер openrouter: ключ задан; связь с сервисом не проверена.",
             )
         return _readiness_item(
             item_id="tts_provider",
@@ -238,7 +245,12 @@ def _check_tts_provider(settings: Any) -> dict[str, str]:
 
 def _check_api_key(*, item_id: str, label: str, has_key: bool, hint: str) -> dict[str, str]:
     if has_key:
-        return _readiness_item(item_id=item_id, label=label, status="ok", detail="Ключ задан.")
+        return _readiness_item(
+            item_id=item_id,
+            label=label,
+            status="ok",
+            detail="Ключ задан; связь с сервисом не проверена.",
+        )
     return _readiness_item(
         item_id=item_id, label=label, status="warn", detail="Ключ не задан.", hint=hint
     )
@@ -262,11 +274,61 @@ def _build_readiness(settings: Any) -> dict[str, Any]:
         key=lambda status: _READINESS_SEVERITY_ORDER.get(status, 1),
         default="ok",
     )
-    return {"ok": True, "overall": overall, "checks": checks}
+    ffmpeg_ready = checks[0]["status"] == "ok"
+    local_tts = (
+        checks[2]["status"] == "ok"
+        if settings.tts_provider == "macos"
+        else bool(shutil.which("say") and shutil.which("afconvert"))
+    )
+    return {
+        "ok": True,
+        "overall": overall,
+        "checks": checks,
+        "capabilities": {
+            "local_tts": bool(ffmpeg_ready and local_tts),
+            "local_asr": bool(ffmpeg_ready and available_backends()),
+            "cloud_llm": bool(settings.openrouter_api_key),
+            "cloud_tts": bool(settings.openrouter_api_key),
+            "cloud_asr": bool(CloudAudioAsrAdapter().is_available()),
+        },
+        "capabilities_note": "Облачные возможности отражают наличие настроек; связь с сервисами не проверена.",
+    }
 
 
 def _active_revision_input_path(paths: dict[str, Path], input_files: list[str]) -> str:
     """Prefer the scenario file owned by the active revision."""
+
+    # The normalized document retains the exact original path; a revision
+    # manifest only has a basename, which can collide across inbox folders.
+    try:
+        document = json.loads(paths["normalized"].read_text(encoding="utf-8"))
+        source = str(document.get("source") or "")
+    except (OSError, TypeError, ValueError):
+        source = ""
+    if source:
+        root = paths["root"].resolve()
+        source_path = Path(source)
+        if not source_path.is_absolute():
+            source_path = root.parent.parent / source_path
+        project_marker = unicodedata.normalize("NFC", f"projects/{paths['root'].name}/")
+        norm_source = unicodedata.normalize("NFC", source)
+        marker_idx = norm_source.find(project_marker)
+        if not source_path.exists() and marker_idx >= 0:
+            source_path = root.parent.parent / norm_source[marker_idx:]
+        is_revision_snapshot = source_path.resolve().is_relative_to(
+            paths["scenario_versions"].resolve()
+        )
+        if not is_revision_snapshot:
+            for value in input_files:
+                candidate = root.parent.parent / value
+                if candidate.resolve() == source_path.resolve():
+                    return value
+                try:
+                    if candidate.samefile(source_path):
+                        return value
+                except OSError:
+                    pass
+            return ""
 
     active_path = paths["work"] / "active_revision.json"
     try:
@@ -278,12 +340,19 @@ def _active_revision_input_path(paths: dict[str, Path], input_files: list[str]) 
     except (OSError, TypeError, ValueError, json.JSONDecodeError):
         source_file = ""
     if source_file:
+        nfc_source_file = unicodedata.normalize("NFC", source_file)
         active_input = next(
-            (value for value in input_files if Path(value).name == source_file),
+            (
+                value
+                for value in input_files
+                if unicodedata.normalize("NFC", Path(value).name) == nfc_source_file
+            ),
             "",
         )
         if active_input:
             return active_input
+    if source:
+        return ""
     return input_files[0] if input_files else ""
 
 
@@ -346,16 +415,27 @@ def register_core_routes(app: Flask, services: ModuleType) -> None:
 
         input_files = services._discover_input_files(paths["input"], project)
         active_input = _active_revision_input_path(paths, input_files)
+        try:
+            tts_model = normalize_openrouter_tts_model(None, settings.openrouter_tts_model)
+        except ValueError:
+            tts_model = DEFAULT_OPENROUTER_TTS_MODEL
         defaults = {
             "project": project,
             "input_path": (active_input or f"projects/{project}/input/scenario.docx"),
+            "normalization_input_path": active_input,
+            "has_normalization": paths["normalized"].is_file(),
             "output_path": f"projects/{project}/work/scenario_prepared.json",
             "raw_output_path": f"projects/{project}/work/scenario_raw.txt",
             "prepared_path": f"projects/{project}/work/scenario_prepared.json",
             "speaker_dir": f"projects/{project}/speaker",
             "manifest_path": f"projects/{project}/speaker/manifest.json",
             "provider": settings.tts_provider,
-            "tts_model": settings.openrouter_tts_model,
+            "tts_model": tts_model,
+            "tts_models": [
+                {"id": model, "label": spec.label, "style": spec.style}
+                for model, spec in OPENROUTER_TTS_MODELS.items()
+            ],
+            "tts_model_aliases": OPENROUTER_TTS_MODEL_ALIASES,
             "gender": settings.tts_gender,
         }
         return render_template("project.html", defaults=defaults, status=status)

@@ -20,6 +20,8 @@ class FinalReviewJobServices(Protocol):
     _FINAL_REVIEW_JOBS: dict[str, JsonDict]
     _FINAL_REVIEW_JOBS_LOCK: Any
     _FINAL_REVIEW_ACTIVE_PROJECTS: set[str]
+    _FINAL_REVIEW_CANCEL_EVENTS: dict[str, Any]
+    _ASR_SEMAPHORE: Any
     uuid: ModuleType
     FullTimeline: type[FullTimelineModel]
 
@@ -49,6 +51,10 @@ class FinalReviewJobServices(Protocol):
 
     def _read_json_safe(self, path: Path) -> JsonDict: ...
 
+    def _record_final_review_iteration(
+        self, project: str, job: JsonDict, corrections: list[JsonDict], request_id: str = ""
+    ) -> JsonDict: ...
+
     def _make_openrouter_usage_callback(self, project: str, **context: Any) -> UsageCallback: ...
 
     def _update_final_review_job(self, job_id: str, **updates: Any) -> JsonDict | None: ...
@@ -68,6 +74,23 @@ class FinalReviewJobServices(Protocol):
     def review_rendered_timeline(
         self, timeline: FullTimelineModel, index: WordIndex
     ) -> JsonDict: ...
+
+
+class VoiceoverJobServices(Protocol):
+    """Dependencies consumed by recorded-voiceover recognition jobs."""
+
+    _VOICEOVER_RUNTIME: Any  # job_runtime.JobRegistry
+    _ASR_SEMAPHORE: Any
+
+    def _project_paths(self, project: str) -> dict[str, Path]: ...
+
+    def _utc_now_iso(self) -> str: ...
+
+    def _atomic_write_json_file(self, path: Path, payload: JsonDict) -> None: ...
+
+    def _read_json_safe(self, path: Path) -> JsonDict: ...
+
+    def transcribe_audio(self, audio_path: Path, **options: Any) -> JsonDict: ...
 
 
 class TtsJobServices(Protocol):
@@ -143,6 +166,7 @@ class NormalizationJobServices(Protocol):
     _NORMALIZATION_JOBS_LOCK: Any
     _NORMALIZATION_ACTIVE_PROJECTS: set[str]
     _NORMALIZATION_JOBS_MAX: int
+    _NORMALIZATION_JOBS_TTL_SECONDS: float
 
     def _normalize_project_name(self, name: str) -> str: ...
 
@@ -170,6 +194,8 @@ class NormalizationJobServices(Protocol):
 
     def _persist_normalization_job(self, job: JsonDict) -> None: ...
 
+    def _trim_normalization_jobs_locked(self) -> None: ...
+
     def _update_normalization_job(self, job_id: str, **updates: Any) -> JsonDict | None: ...
 
     def _release_normalization_project(self, project: str) -> None: ...
@@ -189,6 +215,7 @@ class SyncWorkerServices(Protocol):
     threading: ModuleType
     time: ModuleType
     _JobCancelled: type[Exception]
+    _ASR_SEMAPHORE: Any
     WhisperCancelledError: type[Exception]
     AlignmentRequest: Any
     MatcherConfig: Any
@@ -204,6 +231,8 @@ class SyncWorkerServices(Protocol):
 
     def _sync_cancel_event(self, job_id: str) -> Any: ...
 
+    def _get_sync_job(self, job_id: str) -> JsonDict | None: ...
+
     def _update_sync_job(self, job_id: str, **updates: Any) -> JsonDict | None: ...
 
     def _utc_now_iso(self) -> str: ...
@@ -213,6 +242,8 @@ class SyncWorkerServices(Protocol):
     def _transcription_config(self, **options: Any) -> JsonDict: ...
 
     def _resolve_sync_audio_path(self, source: Any, paths: dict[str, Path]) -> Path: ...
+
+    def _ensure_sync_wav(self, source: Any, paths: dict[str, Path]) -> Path | None: ...
 
     def load_word_index(self, path: Path, source_id: str) -> WordIndex: ...
 
@@ -247,6 +278,8 @@ class SyncWorkerServices(Protocol):
         blocks: list[JsonDict],
         *,
         source_speakers: set[tuple[str, ...]] | None = None,
+        preserve_whole_uids: set[str] | None = None,
+        include_host_standup: bool = False,
     ) -> list[JsonDict]: ...
 
     def get_settings(self) -> Any: ...

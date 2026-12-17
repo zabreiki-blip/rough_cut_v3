@@ -6,15 +6,25 @@ import hmac
 import hashlib
 from importlib.metadata import PackageNotFoundError, version as package_version
 import json
+import math
 import os
 from pathlib import Path
 import platform
 import re
+import subprocess
 import sys
 import threading
+import wave
 import time
 from typing import BinaryIO, cast
+import urllib.request
 import uuid
+
+if sys.platform == "darwin":
+    # Avoid calling macOS SystemConfiguration (_scproxy) inside forked Gunicorn
+    # worker threads, which triggers libobjc fork-safety SIGKILL on macOS.
+    setattr(urllib.request, "getproxies_macosx_sysconf", lambda: {})
+    setattr(urllib.request, "proxy_bypass_macosx_sysconf", lambda _host: False)
 
 try:
     from dotenv import load_dotenv
@@ -28,22 +38,39 @@ from werkzeug.exceptions import RequestEntityTooLarge
 
 from api_core_routes import register_core_routes
 import api_final_review_jobs as final_review_jobs
+import api_voiceover_jobs as voiceover_jobs
 import api_stage1_jobs as stage1_jobs
 from api_service_contracts import (
     FinalReviewJobServices,
+    VoiceoverJobServices,
     NormalizationJobServices,
     SyncWorkerServices,
     TtsJobServices,
 )
 from api_stage1_routes import register_stage1_routes
 from api_stage2_routes import register_stage2_routes
+from api_translated_sync_routes import register_translated_sync_routes
 from api_final_review_routes import register_final_review_routes
+from api_voiceover_routes import register_voiceover_routes
 from api_stage3_routes import register_stage3_routes
 from api_stage4_routes import register_stage4_routes
 from api_sync_worker import run_sync_job
 from atomic_io import atomic_write_json
-from job_runtime import JobRegistry, get_job, release_project, reserve_project, update_job
-from openrouter_usage import make_usage_callback, reconcile_pending, usage_summary
+from job_runtime import (
+    JobRegistry,
+    asr_concurrency_limit,
+    get_job,
+    release_project,
+    reserve_project,
+    trim_terminal_jobs,
+    update_job,
+)
+from openrouter_usage import (
+    has_due_pending,
+    make_usage_callback,
+    reconcile_pending,
+    usage_summary,
+)
 from inbox_service import discover_project_inbox
 from logging_config import configure_logging
 from project_service import (
@@ -61,6 +88,7 @@ from project_service import (
 # Extracted route and worker modules resolve the symbols below through this
 # compatibility facade at call time. Tests and integrations also patch them on
 # ``api``, so they are intentionally retained without direct local references.
+from cost_budget import CostBudgetExceeded
 from stage1.analyzer import analyze_script
 from stage1.config import get_settings, validate_env
 from stage1.gemini_tts import (
@@ -85,14 +113,21 @@ from stage1.normalizer import (
     reset_normalization,
     save_normalization,
 )
+from stage1.scenario_structure import find_timecodes, normalize_timecode_value
 from stage1.validator import validate_stage1
 from stage2.timeline_parser import (
+    host_standup_remark,
+    is_host_standup,
+    is_host_standup_label,
+    is_label_only_sync,
+    life_parts,
     normalized_sync_fragments,
     parse_normalized_timeline,
     sync_fragment_id,
 )
 from stage2.placeholder import generate_placeholder, generate_versioned_placeholder
 from stage2.sync_llm_review import SemanticCandidate, review_candidates_with_llm
+from stage2.sync_quote import _sync_prefix_end, _sync_quote, life_unit_fragments  # noqa: F401
 from stage2.sync_matcher import MatcherConfig, SyncMatcher, normalize_text
 from stage2.sync_models import (
     AlignmentRequest,
@@ -108,7 +143,16 @@ from stage2.assembly_manifest import (
     attach_scenario_revision,
     validate_assembly_manifest,
 )
+from stage2.cloud_asr import _probe_duration as probe_media_duration
 from stage2.sync_storage import SyncMatchStore, SyncSourceStore
+from voiceover.readiness import voiceover_readiness
+from stage_common import (
+    _timeline_matches_are_current,
+    _timeline_voiceover_is_current,
+    classify_sync_matches,
+    placeholder_reason,
+    timeline_sync_summary,
+)
 from stage2.sync_transcript import (
     ingest_word_index,
     load_word_index,
@@ -124,7 +168,11 @@ from stage4.revision_assets import (
     revision_speaker_alias_dir,
     save_tts_manifest as save_voiceover_tts_manifest,
 )
-from stage4.versioning import inspect_revision_state, repair_active_revision_metadata
+from stage4.versioning import (
+    _detect_revision_state,
+    inspect_revision_state,
+    repair_active_revision_metadata,
+)
 
 
 _DEFAULT_SYNC_AUDIO_MAX_BYTES = 4 * 1024 * 1024 * 1024
@@ -211,6 +259,10 @@ _TTS_JOBS_MAX = 200
 _TTS_JOBS_TTL_SECONDS = 24 * 60 * 60
 _TTS_CONCURRENT_MAX = 3
 _TTS_SEMAPHORE = threading.Semaphore(_TTS_CONCURRENT_MAX)
+# Global cap on simultaneous ASR transcriptions (sync + final review, local or
+# cloud). Held only around the transcribe_audio call, never the whole job.
+_ASR_CONCURRENT_MAX = asr_concurrency_limit()
+_ASR_SEMAPHORE = threading.Semaphore(_ASR_CONCURRENT_MAX)
 _TTS_ACTIVE_PROJECTS = _TTS_RUNTIME.active_projects
 _TTS_CANCEL_EVENTS = _TTS_RUNTIME.cancel_events
 _SOURCE_HASH_CACHE: dict[str, tuple[int, int, str]] = {}
@@ -227,11 +279,14 @@ _FINAL_REVIEW_RUNTIME = JobRegistry()
 _FINAL_REVIEW_JOBS = _FINAL_REVIEW_RUNTIME.jobs
 _FINAL_REVIEW_JOBS_LOCK = _FINAL_REVIEW_RUNTIME.lock
 _FINAL_REVIEW_ACTIVE_PROJECTS = _FINAL_REVIEW_RUNTIME.active_projects
+_FINAL_REVIEW_CANCEL_EVENTS = _FINAL_REVIEW_RUNTIME.cancel_events
+_VOICEOVER_RUNTIME = JobRegistry()
 _NORMALIZATION_RUNTIME = JobRegistry()
 _NORMALIZATION_JOBS = _NORMALIZATION_RUNTIME.jobs
 _NORMALIZATION_JOBS_LOCK = _NORMALIZATION_RUNTIME.lock
 _NORMALIZATION_ACTIVE_PROJECTS = _NORMALIZATION_RUNTIME.active_projects
 _NORMALIZATION_JOBS_MAX = 50
+_NORMALIZATION_JOBS_TTL_SECONDS = 24 * 60 * 60
 _PROJECT_TRANSITION_LOCKS: dict[str, threading.RLock] = {}
 _PROJECT_TRANSITION_LOCKS_GUARD = threading.Lock()
 
@@ -242,6 +297,9 @@ register_job_registry("озвучки", _TTS_JOBS_LOCK, _TTS_ACTIVE_PROJECTS)
 register_job_registry("нормализации", _NORMALIZATION_JOBS_LOCK, _NORMALIZATION_ACTIVE_PROJECTS)
 register_job_registry("сопоставления СНХ", _SYNC_JOBS_LOCK, _SYNC_ACTIVE_PROJECTS)
 register_job_registry("финальной проверки", _FINAL_REVIEW_JOBS_LOCK, _FINAL_REVIEW_ACTIVE_PROJECTS)
+register_job_registry(
+    "распознавания закадра", _VOICEOVER_RUNTIME.lock, _VOICEOVER_RUNTIME.active_projects
+)
 
 
 class AudioUploadTooLargeError(ValueError):
@@ -387,21 +445,64 @@ def _make_openrouter_usage_callback(
     )
 
 
-def _openrouter_usage_summary(project: str, *, reconcile: bool = False) -> dict:
-    paths = _ensure_project(project)
-    if reconcile:
-        try:
-            import requests
+_OPENROUTER_RECONCILE_ACTIVE: set[str] = set()
+_OPENROUTER_RECONCILE_GUARD = threading.Lock()
 
-            settings = get_settings()
-            reconcile_pending(
-                paths["openrouter_usage"],
-                api_key=settings.openrouter_api_key,
-                request_fn=requests.get,
-            )
-        except Exception:
-            app.logger.exception("Could not reconcile OpenRouter TTS usage")
-    return usage_summary(paths["openrouter_usage"])
+
+def _reconcile_openrouter_usage(project: str) -> None:
+    """Синхронный шаг уточнения pending-расходов (внешние запросы к OpenRouter)."""
+    try:
+        import requests
+
+        paths = _ensure_project(project)
+        reconcile_pending(
+            paths["openrouter_usage"],
+            api_key=get_settings().openrouter_api_key,
+            request_fn=requests.get,
+        )
+    except Exception:
+        app.logger.exception("Could not reconcile OpenRouter TTS usage")
+
+
+def _run_openrouter_reconcile(project: str) -> None:
+    try:
+        _reconcile_openrouter_usage(project)
+    finally:
+        with _OPENROUTER_RECONCILE_GUARD:
+            _OPENROUTER_RECONCILE_ACTIVE.discard(project)
+
+
+def _schedule_openrouter_reconcile(project: str, ledger_path: Path) -> bool:
+    """Запускает фоновое уточнение, не более одного на проект."""
+    if not get_settings().openrouter_api_key or not has_due_pending(ledger_path):
+        return False
+    with _OPENROUTER_RECONCILE_GUARD:
+        if project in _OPENROUTER_RECONCILE_ACTIVE:
+            return False
+        _OPENROUTER_RECONCILE_ACTIVE.add(project)
+    worker = threading.Thread(
+        target=_run_openrouter_reconcile,
+        args=(project,),
+        daemon=True,
+        name=f"openrouter-usage-{project}",
+    )
+    try:
+        worker.start()
+    except Exception:
+        with _OPENROUTER_RECONCILE_GUARD:
+            _OPENROUTER_RECONCILE_ACTIVE.discard(project)
+        app.logger.exception("Could not start OpenRouter usage reconciliation")
+        return False
+    return True
+
+
+def _openrouter_usage_summary(project: str, *, reconcile: bool = False) -> dict:
+    """Возвращает сохранённую сводку; уточнение pending идёт в фоне, не в запросе."""
+    paths = _ensure_project(project)
+    summary = usage_summary(paths["openrouter_usage"])
+    if reconcile and summary.get("pending_count"):
+        _schedule_openrouter_reconcile(project, paths["openrouter_usage"])
+    return summary
 
 
 def _save_voiceover_revision_assets(project: str, result: dict) -> dict:
@@ -484,7 +585,13 @@ def _normalization_source_is_current(document: dict, project_root: Path) -> bool
     return current_hash == expected_hash
 
 
-def _confirmed_normalization(project: str) -> tuple[dict | None, str]:
+def _confirmed_normalization_read_only(project: str) -> tuple[dict | None, str]:
+    """Same answer as ``_confirmed_normalization`` but never finishes an interrupted activation."""
+
+    return _confirmed_normalization(project, recover=False)
+
+
+def _confirmed_normalization(project: str, *, recover: bool = True) -> tuple[dict | None, str]:
     paths = _project_paths(project)
     normalized_path = paths["normalized"]
     if not normalized_path.exists():
@@ -494,7 +601,8 @@ def _confirmed_normalization(project: str) -> tuple[dict | None, str]:
     except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
         return None, "invalid"
     try:
-        if inspect_revision_state(paths).get("blocking"):
+        revision_state = inspect_revision_state(paths) if recover else _detect_revision_state(paths)
+        if revision_state.get("blocking"):
             return None, "revision_state_conflict"
     except (OSError, ValueError):
         return None, "revision_state_conflict"
@@ -596,6 +704,8 @@ def _build_status(project: str) -> dict:
             block_id = str(item.get("id", "")).strip()
             if block_id and block_id not in existing:
                 missing_ids.append(block_id)
+    # A block is voiced by a recording range OR a TTS WAV; ``missing_ids`` stays the TTS view.
+    voiceover = voiceover_readiness(paths, normalization, active_speaker_dir)
 
     return {
         "project": project,
@@ -609,6 +719,8 @@ def _build_status(project: str) -> dict:
         "manifest_exists": manifest_path.exists(),
         "manifest_items_count": len(manifest_items) if isinstance(manifest_items, list) else 0,
         "missing_ids": missing_ids,
+        "voiceover": {key: value for key, value in voiceover.items() if key != "blocks"},
+        "voiceover_blocks": voiceover["blocks"],
         "normalization_exists": paths["normalized"].exists(),
         "normalization_status": str(normalization.get("status") or "missing"),
         "normalization_revision": normalization.get("revision"),
@@ -620,7 +732,12 @@ def _build_status(project: str) -> dict:
             paths["timeline"].is_file()
             and confirmed_normalization
             and timeline.get("normalization_revision") == confirmed_normalization.get("revision")
+            and _timeline_matches_are_current(
+                timeline, confirmed_normalization, SyncMatchStore(paths["sync_matches"])
+            )
+            and _timeline_voiceover_is_current(timeline, confirmed_normalization, paths)
         ),
+        "timeline_sync_summary": timeline_sync_summary(timeline),
         "openrouter_usage": _openrouter_usage_summary(project),
     }
 
@@ -738,6 +855,7 @@ def _run_tts_job(
     speed: float = 1.0,
     tts_model: str | None = None,
     tts_style: str = "",
+    expected_revision_id: str | None = None,
 ) -> None:
     stage1_jobs.run_tts_job(
         _tts_job_services(),
@@ -752,6 +870,7 @@ def _run_tts_job(
         speed=speed,
         tts_model=tts_model,
         tts_style=tts_style,
+        expected_revision_id=expected_revision_id,
     )
 
 
@@ -782,6 +901,8 @@ def _normalization_exception(exc: Exception):
         return _json_error(str(exc) or "normalization revision conflict", 409)
     if isinstance(exc, SourceChangedError):
         return _json_error(str(exc) or "normalization source changed", 409)
+    if isinstance(exc, CostBudgetExceeded):
+        return _json_error(str(exc), 409)
     if isinstance(exc, NormalizationValidationError):
         return jsonify(
             {
@@ -789,6 +910,9 @@ def _normalization_exception(exc: Exception):
                 "error": "normalization_validation_failed",
                 "message": str(exc),
                 "errors": list(getattr(exc, "errors", []) or []),
+                # Structured reasons: [{code, uid, order, message, severity}].
+                "issues": list(getattr(exc, "issues", []) or []),
+                "codes": sorted({i["code"] for i in getattr(exc, "issues", []) or []}),
             }
         ), 422
     if isinstance(exc, FileNotFoundError):
@@ -811,6 +935,10 @@ def _normalization_payload_for_save(payload: dict, normalized_path: Path) -> dic
 
 def _persist_normalization_job(job: dict) -> None:
     stage1_jobs.persist_normalization_job(_normalization_job_services(), job)
+
+
+def _trim_normalization_jobs_locked() -> None:
+    stage1_jobs.trim_normalization_jobs_locked(_normalization_job_services())
 
 
 def _create_normalization_job(
@@ -966,6 +1094,12 @@ def _resolve_sync_audio_path(source: SyncSource, paths: dict[str, Path]) -> Path
     canonical = _canonical_audio_path(paths, source.id)
     if canonical.is_file():
         return canonical
+    return _resolve_guide_media_path(source, paths)
+
+
+def _resolve_guide_media_path(source: SyncSource, paths: dict[str, Path]) -> Path:
+    """Resolve ``guide_audio`` itself (ignoring the canonical WAV)."""
+    canonical = _canonical_audio_path(paths, source.id)
     value = str(source.guide_audio or "").strip()
     if not value:
         return canonical
@@ -982,6 +1116,160 @@ def _resolve_sync_audio_path(source: SyncSource, paths: dict[str, Path]) -> Path
         if resolved.is_file():
             return resolved
     return candidates[0].resolve()
+
+
+_SYNC_WAV_LOCKS: dict[str, threading.Lock] = {}
+_SYNC_WAV_LOCKS_GUARD = threading.Lock()
+_SYNC_WAV_DEFAULT_TIMEOUT_SEC = 600.0
+
+
+def _sync_wav_lock(source_id: str) -> threading.Lock:
+    with _SYNC_WAV_LOCKS_GUARD:
+        return _SYNC_WAV_LOCKS.setdefault(source_id, threading.Lock())
+
+
+def _is_valid_wav(path: Path) -> bool:
+    """True for a readable RIFF/WAVE file with a sane header."""
+    try:
+        with wave.open(str(path), "rb") as stream:
+            return stream.getframerate() > 0 and stream.getnchannels() > 0
+    except (OSError, EOFError, wave.Error):
+        return False
+
+
+def _sync_wav_timeout_sec() -> float:
+    try:
+        value = float(os.getenv("SYNC_WAV_EXTRACT_TIMEOUT_SEC", "").strip())
+    except ValueError:
+        return _SYNC_WAV_DEFAULT_TIMEOUT_SEC
+    return value if value > 0 else _SYNC_WAV_DEFAULT_TIMEOUT_SEC
+
+
+def _ffmpeg_stderr_tail(value: object, limit: int = 300) -> str:
+    text = value.decode("utf-8", "replace") if isinstance(value, bytes) else str(value or "")
+    return " ".join(text.split())[-limit:]
+
+
+def _media_duration_or_none(path: Path) -> float | None:
+    """ffprobe duration of a media file; ``None`` when it cannot be determined."""
+    try:
+        value = float(probe_media_duration(path))
+    except Exception:  # noqa: BLE001 - unknown duration must never break a sync start
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def _wav_duration_or_none(path: Path) -> float | None:
+    try:
+        with wave.open(str(path), "rb") as stream:
+            rate = stream.getframerate()
+            return stream.getnframes() / rate if rate > 0 else None
+    except (OSError, EOFError, wave.Error):
+        return None
+
+
+def _stale_canonical_wav_media(
+    source: SyncSource, paths: dict[str, Path], canonical: Path
+) -> Path | None:
+    """Return the review media when the canonical WAV was not made from it.
+
+    A canonical WAV is the decoded audio of the source media. It is stale when
+    its duration differs from the media duration by more than
+    ``max(1 s, 0.5%)`` (e.g. it was extracted from a different, longer version
+    of the recording). Modification times are ignored: a copied file keeps the
+    same audio but may have a newer or older mtime. Unknown durations never
+    count as a mismatch.
+    """
+    if source.source_kind != "review_media" or not source.media_path.strip():
+        return None
+    media_value = Path(source.media_path)
+    media = (media_value if media_value.is_absolute() else paths["root"] / media_value).resolve()
+    if not media.is_relative_to(paths["root"].resolve()):
+        raise ValueError("media_path must be inside the project directory")
+    if not media.is_file() or media == canonical.resolve():
+        return None
+    media_duration = _media_duration_or_none(media)
+    wav_duration = _wav_duration_or_none(canonical)
+    if media_duration is None or wav_duration is None:
+        return None
+    if abs(wav_duration - media_duration) > max(1.0, media_duration * 0.005):
+        app.logger.warning(
+            "Canonical sync WAV of %s lasts %.1f s but its media %.1f s; re-extracting",
+            source.id,
+            wav_duration,
+            media_duration,
+        )
+        return media
+    return None
+
+
+def _ensure_sync_wav(source: SyncSource, paths: dict[str, Path]) -> Path | None:
+    """Guarantee that a source has a WAV for ASR; return its path.
+
+    Review media may point ``guide_audio`` at a viewing video (.mpg etc.).
+    The pipeline works from WAV, so such a file is decoded once into the
+    canonical ``sync_audio/<id>.wav`` (atomic replace). The stored source is
+    left untouched: the canonical file takes precedence in the resolver.
+    An existing canonical WAV that does not match the review media (older, or
+    a different duration) is decoded again; the word index built from the old
+    WAV then fails the audio-signature check and is re-transcribed.
+    Returns ``None`` when the source has no media file at all (the worker
+    keeps reporting that per source). Raises ``ValueError`` on a path escape
+    or an ffmpeg failure.
+    """
+    canonical = _canonical_audio_path(paths, source.id)
+    with _sync_wav_lock(source.id):
+        stale_media: Path | None = None
+        if canonical.is_file() and _is_valid_wav(canonical):
+            stale_media = _stale_canonical_wav_media(source, paths, canonical)
+            if stale_media is None:
+                return canonical
+        guide = stale_media or _resolve_guide_media_path(source, paths)
+        if stale_media is None:
+            if not guide.is_file():
+                if canonical.is_file():
+                    raise ValueError(f"invalid canonical sync WAV for {source.id}")
+                return None
+            if guide.resolve() != canonical.resolve() and _is_valid_wav(guide):
+                return guide
+            if guide.resolve() == canonical.resolve():
+                raise ValueError(f"invalid canonical sync WAV for {source.id}")
+
+        canonical.parent.mkdir(parents=True, exist_ok=True)
+        temporary = canonical.with_name(f".{canonical.name}.{uuid.uuid4().hex}.upload")
+        # Corrupted/missing audio packets (e.g. DVD .mpg) are padded with silence so
+        # WAV time stays aligned with the media timeline instead of drifting.
+        command = [
+            "ffmpeg", "-nostdin", "-y", "-i", str(guide),
+            "-vn", "-map", "0:a:0", "-af", "aresample=async=1:first_pts=0",
+            "-ac", "1", "-ar", "48000",
+            "-c:a", "pcm_s16le", "-f", "wav", str(temporary),
+        ]  # fmt: skip
+        try:
+            try:
+                proc = subprocess.run(
+                    command,
+                    capture_output=True,
+                    timeout=_sync_wav_timeout_sec(),
+                    check=False,
+                )
+            except FileNotFoundError as exc:
+                raise ValueError(f"ffmpeg not found; cannot extract WAV for {source.id}") from exc
+            except subprocess.TimeoutExpired as exc:
+                raise ValueError(f"ffmpeg timed out extracting WAV for {source.id}") from exc
+            except OSError as exc:
+                raise ValueError(f"ffmpeg failed to start for {source.id}: {exc}") from exc
+            if proc.returncode != 0:
+                raise ValueError(
+                    f"ffmpeg failed extracting WAV for {source.id} (exit {proc.returncode}): "
+                    f"{_ffmpeg_stderr_tail(proc.stderr)}"
+                )
+            if not temporary.is_file() or not _is_valid_wav(temporary):
+                raise ValueError(f"ffmpeg produced an invalid WAV for {source.id}")
+            os.replace(temporary, canonical)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return canonical
 
 
 _TRANSCRIPTION_CACHE_KEY = "transcription_cache"
@@ -1038,7 +1326,7 @@ def _transcription_config(
         or "<backend-default>"
     )
     cloud_timestamp_mapping = (
-        "2" if configured_backend.lower() in {"cloud", "cloud-audio", "openrouter"} else ""
+        "4" if configured_backend.lower() in {"cloud", "cloud-audio", "openrouter"} else ""
     )
     return {
         "backend": configured_backend.lower(),
@@ -1055,9 +1343,20 @@ def _transcription_config(
         "faster_whisper_version": _installed_version("faster-whisper"),
         "mlx_whisper_version": _installed_version("mlx-whisper"),
         "openai_whisper_version": _installed_version("openai-whisper"),
-        # Bump only cloud indexes: cloud ASR now repairs rare stretched
-        # timestamp scales before word interpolation, so older cached words
-        # must not be reused with the obsolete scale.
+        # Bump only cloud indexes. "2": cloud ASR repairs rare stretched
+        # timestamp scales before word interpolation. "3": 5-minute parts,
+        # re-recognition of coverage holes and a coverage report; indexes
+        # from 20-minute parts silently lost 30-45% of speech and must not
+        # be reused. "4": long holes are re-recognized in pieces of up to
+        # 2 minutes; "3" indexes are redone only if speech is still missing.
+        # The local hole repair (SYNC_CLOUD_ASR_LOCAL_REPAIR*, see
+        # stage2.local_hole_repair) is deliberately NOT part of this config or
+        # of the mapping: toggling it must not trigger a paid cloud re-run of
+        # every cached index. The repair result is stored in the index itself
+        # (coverage.local_repaired_ranges / silent_ranges / local_repair).
+        # Cached indexes with leftover holes are repaired locally by the ASR
+        # phase (stage2.cached_index_repair) once per repair settings; no
+        # forced paid re-run is needed.
         "cloud_timestamp_mapping": cloud_timestamp_mapping,
     }
 
@@ -1169,46 +1468,6 @@ def _cleanup_stale_uploads(directory: Path, *, max_age_seconds: int = 24 * 60 * 
     return removed
 
 
-def _sync_quote(block: dict) -> str:
-    """Remove a scenario speaker/role/timecode prefix before fuzzy matching."""
-    text = str(block.get("normalized_text") or block.get("original_text") or "").strip()
-    if not text:
-        return ""
-
-    timecode = str(block.get("timecode_start") or "").strip()
-    timecode_end = str(block.get("timecode_end") or "").strip()
-    if timecode:
-        position = text.find(timecode)
-        # Only a timestamp in the scenario prefix is structural. A timestamp
-        # mentioned later in the quote must remain part of the quote.
-        if 0 <= position <= 180:
-            end = position + len(timecode)
-            if timecode_end:
-                end_position = text.find(timecode_end, end, end + 32)
-                if end_position >= 0:
-                    between = text[end:end_position]
-                    if not re.search(r"[A-Za-zА-Яа-яЁё0-9]", between):
-                        end = end_position + len(timecode_end)
-            quote = text[end:].lstrip(" \t\r\n:;,.…—–-")
-            if quote:
-                return quote
-
-    speaker = str(block.get("speaker") or "").strip()
-    role = str(block.get("role") or "").strip()
-    if speaker and text.casefold().startswith(speaker.casefold()):
-        remainder = text[len(speaker) :].lstrip(" \t,")
-        # A malformed legacy label can put the start of the quote into the
-        # role field (``Лукьянова: начало реплики``). Its name prefix is
-        # structural, while the rest must remain searchable text.
-        role_prefix = role.split(":", 1)[0].strip() if ":" in role else role
-        if role_prefix and remainder.casefold().startswith(role_prefix.casefold()):
-            remainder = remainder[len(role_prefix) :]
-        quote = remainder.lstrip(" \t\r\n:;,.…—–-")
-        if quote:
-            return quote
-    return text
-
-
 _EDITORIAL_SPEAKER_MARKERS = frozenset({"снх", "синхрон", "sync", "лайф", "life"})
 
 
@@ -1247,9 +1506,18 @@ def _matching_speaker(
 
 
 def _sync_alignment_units(
-    blocks: list[dict], *, source_speakers: set[tuple[str, ...]] | None = None
+    blocks: list[dict],
+    *,
+    source_speakers: set[tuple[str, ...]] | None = None,
+    preserve_whole_uids: set[str] | None = None,
+    include_host_standup: bool = False,
 ) -> list[dict[str, object]]:
-    """Expand a canonical speaker block into independently matchable pieces."""
+    """Expand a canonical speaker block into independently matchable pieces.
+
+    A text-less host stand-up (``ВЕДУЩИЙ № N``) has nothing to search for, so it yields no
+    unit -- unless ``include_host_standup`` asks for the storable (manually assigned,
+    never auto-matched) unit, like a LIFE one.
+    """
     units: list[dict[str, object]] = []
     last_speaker = {"sync": "", "host": ""}
     for block in blocks:
@@ -1267,18 +1535,36 @@ def _sync_alignment_units(
             speaker = speaker_selector
             if speaker:
                 last_speaker[block_type] = speaker
-        raw_fragments = block.get("sync_fragments")
-        fragments = (
-            normalized_sync_fragments(block)
-            if block_type == "sync" and isinstance(raw_fragments, list) and raw_fragments
-            else [
-                {
-                    "text": _sync_quote(block),
-                    "timecode_start": str(block.get("timecode_start") or "").strip(),
-                    "timecode_end": str(block.get("timecode_end") or "").strip(),
-                }
-            ]
-        )
+        if block_type == "sync" and is_label_only_sync(block):
+            continue
+        if is_host_standup_label(block):
+            continue
+        if is_host_standup(block):
+            if include_host_standup:
+                units.append(
+                    {
+                        "segment_id": parent_uid,
+                        "parent_block_uid": parent_uid,
+                        "fragment_index": 0,
+                        "fragment_count": 1,
+                        "text": host_standup_remark(block),
+                        "timecode_start": "",
+                        "speaker": "",
+                        "block": block,
+                    }
+                )
+            continue
+        if block_type == "sync":
+            fragments = normalized_sync_fragments(
+                block
+                if block.get("sync_fragments")
+                else {**block, "normalized_text": _sync_quote(block)},
+                preserve_whole=parent_uid in (preserve_whole_uids or set()),
+            )
+        else:
+            # A LIFE ``+`` splice is stored as several independent inserts; a
+            # block without them (or with a single one) stays one unit.
+            fragments = life_unit_fragments(block, life_only=block_type == "life")
         for index, fragment in enumerate(fragments):
             units.append(
                 {
@@ -1296,10 +1582,46 @@ def _sync_alignment_units(
 
 
 def _sync_summary(matches: list[SyncMatch]) -> dict[str, int]:
+    # LIFE matches are assigned by hand and never auto-matched: they must not look like
+    # not_found/unmatched quotes, so they get their own counter.
+    life_assigned = sum(item.metadata.get("block_type") == "life" for item in matches)
+    matches = [item for item in matches if item.metadata.get("block_type") != "life"]
+    # A confirmed match flagged ``retime_pending_review`` (word times were retimed, the
+    # kept manual range awaits re-confirmation) counts as needing review, not as ready.
+    pending = [bool(item.metadata.get("retime_pending_review")) for item in matches]
     auto_matched = sum(item.status == "auto_matched" for item in matches)
-    confirmed = sum(item.status == "confirmed" for item in matches)
-    needs_review = sum(item.status == "needs_review" for item in matches)
-    not_found = sum(item.status == "not_found" for item in matches)
+    confirmed = sum(
+        item.status == "confirmed" and not flagged for item, flagged in zip(matches, pending)
+    )
+    needs_review = sum(
+        item.status == "needs_review" or (item.status == "confirmed" and flagged)
+        for item, flagged in zip(matches, pending)
+    )
+    # Not-found reasons come from the single stage_common classifier so the sync panel and
+    # the assembly plan agree: asr_failed, no_speaker and no_file are counted separately.
+    reasons = [
+        placeholder_reason(
+            {
+                "type": "snh",
+                "match_status": item.status,
+                "source_id": item.source_id,
+                "source_in_sec": item.source_in_sec,
+                "source_out_sec": item.source_out_sec,
+                "unmatched_reason": item.metadata.get("unmatched_reason"),
+                "speaker": item.speaker,
+            }
+        )
+        for item in matches
+        if item.status == "not_found"
+    ]
+    not_found = len(reasons)
+    asr_failed = reasons.count("asr_failed")
+    no_speaker = reasons.count("no_speaker")
+    no_file = reasons.count("no_file")
+    # Speaker has no recording yet: the quote is expected to match once it is loaded.
+    # asr_failed is a failure, not a wait: it stays in ``unmatched`` (and is also reported
+    # separately as ``asr_failed``) but never in ``no_source``.
+    no_source = no_file + no_speaker
     return {
         "auto_matched": auto_matched,
         "confirmed": confirmed,
@@ -1307,13 +1629,25 @@ def _sync_summary(matches: list[SyncMatch]) -> dict[str, int]:
         "not_found": not_found,
         "matched": auto_matched + confirmed,
         "review": needs_review,
-        "unmatched": not_found,
+        "unmatched": not_found - no_source,
+        "no_source": no_source,
+        "no_speaker": no_speaker,
+        "no_file": no_file,
+        "asr_failed": asr_failed,
+        "life_assigned": life_assigned,
     }
 
 
+# Worker-only fields of a sync job record that must not reach status responses.
+_SYNC_JOB_PRIVATE_FIELDS = ("llm_cost_env",)
+
+
 def _sync_job_with_live_summary(job: dict) -> dict:
-    """Refresh terminal job counters after matches are reviewed in the browser."""
-    snapshot = dict(job)
+    """Refresh terminal job counters after matches are reviewed in the browser.
+
+    Also strips worker-only fields: the result is the public status payload.
+    """
+    snapshot = {k: v for k, v in job.items() if k not in _SYNC_JOB_PRIVATE_FIELDS}
     if str(snapshot.get("status") or "") in {"queued", "running", "cancelling"}:
         return snapshot
     project = str(snapshot.get("project") or "").strip()
@@ -1326,20 +1660,28 @@ def _sync_job_with_live_summary(job: dict) -> dict:
         return snapshot
     confirmed, _reason = _confirmed_normalization(project)
     if confirmed is not None:
-        normalization_revision = confirmed.get("revision")
-        scenario_revision_id = str(confirmed.get("scenario_revision_id") or "")
-        matches = [
-            item
-            for item in matches
-            if item.metadata.get("normalization_revision") in (None, "", normalization_revision)
-            and (
-                not str(item.metadata.get("scenario_revision_id") or "")
-                or not scenario_revision_id
-                or str(item.metadata.get("scenario_revision_id") or "") == scenario_revision_id
+        matches, _stale, _stale_life = classify_sync_matches(matches, confirmed)
+        confirmed_uids = {item.segment_id for item in matches if item.status == "confirmed"}
+        valid_ids = {
+            str(unit.get("segment_id") or "")
+            for unit in _sync_alignment_units(
+                [
+                    block
+                    for block in confirmed.get("blocks", [])
+                    if str(block.get("type") or "").lower() in {"sync", "host", "life"}
+                ],
+                preserve_whole_uids=confirmed_uids,
+                include_host_standup=True,
             )
-        ]
+        }
+        matches = [item for item in matches if item.segment_id in valid_ids]
     snapshot.update(_sync_summary(matches))
     return snapshot
+
+
+# Bump when matcher logic changes decisions (cached non-confirmed matches are recomputed).
+# 6: ranges are corrected from the local transcript when the cloud range is implausible.
+_SYNC_MATCHING_FINGERPRINT_VERSION = 6
 
 
 def _sync_matching_fingerprint(
@@ -1355,10 +1697,11 @@ def _sync_matching_fingerprint(
     llm_threshold: float,
     llm_limit: int,
     scenario_revision_id: object = "",
+    local_indexes: list[WordIndex] | None = None,
 ) -> str:
     """Identify every durable input that can change a matching decision."""
     payload = {
-        "version": 3,
+        "version": _SYNC_MATCHING_FINGERPRINT_VERSION,
         "normalization_revision": normalization_revision,
         "scenario_revision_id": str(scenario_revision_id or ""),
         "timecode_mode": timecode_mode,
@@ -1383,6 +1726,22 @@ def _sync_matching_fingerprint(
         # Hash the actual words, not only their count/duration. A manual word
         # correction or regenerated transcript must invalidate old decisions.
         "indexes": [item.to_dict() for item in indexes],
+        # Local-Whisper indexes feed the fallback search and the plausibility checks,
+        # so the appearance or change of one must recompute non-confirmed matches.
+        "local_indexes": [
+            {
+                "source_id": item.source_id,
+                "words": len(item.words),
+                "sha256": hashlib.sha256(
+                    json.dumps(
+                        [[word.word, word.start, word.end] for word in item.words],
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                ).hexdigest(),
+            }
+            for item in sorted(local_indexes or [], key=lambda value: value.source_id)
+        ],
     }
     encoded = json.dumps(
         payload,
@@ -1424,6 +1783,29 @@ def _semantic_review_candidates(match: SyncMatch) -> list[SemanticCandidate]:
     return candidates
 
 
+_CANDIDATE_SPECIFIC_METADATA_KEYS = (
+    "plausibility_flags",
+    "review_reason",
+    "local_speech_in_sec",
+    "local_speech_out_sec",
+    "local_confidence",
+    "range_source",
+    "range_corrected_flags",
+    "cloud_speech_in_sec",
+    "cloud_speech_out_sec",
+    "cloud_source_in_sec",
+    "cloud_source_out_sec",
+    "cloud_confidence",
+    "cloud_timing_flags",
+    "speech_in_sec",
+    "speech_out_sec",
+    "gap_flags",
+    "max_internal_gap_sec",
+    "max_word_duration_sec",
+    "semantic_flags",
+)
+
+
 def _apply_semantic_review(
     match: SyncMatch,
     candidates: list[SemanticCandidate],
@@ -1446,6 +1828,14 @@ def _apply_semantic_review(
         if index != selected_index
     ]
     metadata = dict(match.metadata)
+    if (selected.source_id, selected.source_in_sec, selected.source_out_sec) != (
+        match.source_id,
+        match.source_in_sec,
+        match.source_out_sec,
+    ):
+        # Range-specific diagnostics describe the replaced candidate, not the chosen one.
+        for key in _CANDIDATE_SPECIFIC_METADATA_KEYS:
+            metadata.pop(key, None)
     metadata["llm_semantic_review"] = {
         "selected_candidate": selected_index,
         "confidence": round(llm_confidence, 4),
@@ -1507,35 +1897,18 @@ def _load_persisted_sync_job(project: str) -> dict | None:
 
 def _trim_sync_jobs_locked() -> None:
     """Bound completed sync-job history while never evicting active jobs."""
-    now = datetime.now(UTC)
-    terminal_statuses = {"completed", "failed", "cancelled", "interrupted"}
-    terminal_ids = [
-        job_id for job_id, job in _SYNC_JOBS.items() if job.get("status") in terminal_statuses
-    ]
-    for job_id in terminal_ids:
-        stamp = _SYNC_JOBS[job_id].get("finished_at") or _SYNC_JOBS[job_id].get("created_at") or ""
-        try:
-            expired = (now - datetime.fromisoformat(stamp)).total_seconds() > _SYNC_JOBS_TTL_SECONDS
-        except (TypeError, ValueError):
-            expired = False
-        if expired:
-            _SYNC_JOBS.pop(job_id, None)
-            _SYNC_CANCEL_EVENTS.pop(job_id, None)
 
-    terminal_ids = [
-        job_id for job_id, job in _SYNC_JOBS.items() if job.get("status") in terminal_statuses
-    ]
-    ordered_ids = sorted(
-        terminal_ids,
-        key=lambda job_id: (
-            _SYNC_JOBS[job_id].get("finished_at") or _SYNC_JOBS[job_id].get("created_at") or "",
-            job_id,
-        ),
-    )
-    drop_count = max(0, len(_SYNC_JOBS) - _SYNC_JOBS_MAX)
-    for job_id in ordered_ids[:drop_count]:
-        _SYNC_JOBS.pop(job_id, None)
+    def drop_cancel_event(job_id: str) -> None:
         _SYNC_CANCEL_EVENTS.pop(job_id, None)
+
+    trim_terminal_jobs(
+        _SYNC_JOBS,
+        terminal_statuses={"completed", "failed", "cancelled", "interrupted"},
+        now=datetime.now(UTC),
+        ttl_seconds=_SYNC_JOBS_TTL_SECONDS,
+        max_jobs=_SYNC_JOBS_MAX,
+        on_evict=drop_cancel_event,
+    )
 
 
 def _create_sync_job(project: str) -> dict:
@@ -1550,12 +1923,17 @@ def _create_sync_job(project: str) -> dict:
         "transcribed": 0,
         "reused_indexes": 0,
         "source_failures": [],
+        "source_warnings": [],
         "total_segments": 0,
         "total": 0,
         "done": 0,
         "matched": 0,
         "review": 0,
         "unmatched": 0,
+        "no_source": 0,
+        "no_speaker": 0,
+        "no_file": 0,
+        "asr_failed": 0,
         "segment_failures": [],
         "llm_reviewed": 0,
         "llm_review_failures": [],
@@ -1575,6 +1953,13 @@ def _create_sync_job(project: str) -> dict:
         "asr_cost_usd_total": 0.0,
         "asr_timestamp_precision": "",
         "transcription_wall_sec_total": 0.0,
+        "audio_verified": 0,
+        "audio_promoted": 0,
+        "audio_rejected": 0,
+        "audio_partial": 0,
+        "audio_errors": 0,
+        "audio_skipped": 0,
+        "audio_cost_usd": 0.0,
         "created_at": now,
         "started_at": "",
         "finished_at": "",
@@ -1641,6 +2026,7 @@ def _run_sync_job(
     source_scope: str,
     force_transcribe: bool,
     search_window_sec: float,
+    audio_verify: bool | None = None,
 ) -> None:
     run_sync_job(
         _sync_worker_services(),
@@ -1656,6 +2042,7 @@ def _run_sync_job(
         source_scope=source_scope,
         force_transcribe=force_transcribe,
         search_window_sec=search_window_sec,
+        audio_verify=audio_verify,
     )
 
 
@@ -1663,6 +2050,38 @@ def _final_review_job_services() -> FinalReviewJobServices:
     """Resolve dependencies late while exposing a typed worker boundary."""
 
     return cast(FinalReviewJobServices, sys.modules[__name__])
+
+
+def _voiceover_job_services() -> VoiceoverJobServices:
+    """Late-bound dependencies of recorded-voiceover recognition jobs."""
+
+    return cast(VoiceoverJobServices, sys.modules[__name__])
+
+
+def _trigger_voiceover_autodetect(project: str, normalization: dict | None = None) -> dict | None:
+    """Scan ЗАГРУЗИТЬ/Закадр/ and queue a local-only alignment job for a new recording."""
+
+    return voiceover_jobs.trigger_voiceover_autodetect(
+        _voiceover_job_services(), project, normalization
+    )
+
+
+def _autodetect_voiceover(
+    project: str, normalization: dict | None = None, prepared: list | None = None
+):
+    """Like ``_trigger_voiceover_autodetect`` but returns the full scan outcome."""
+
+    return voiceover_jobs.autodetect_voiceover(
+        _voiceover_job_services(), project, normalization, prepared=prepared
+    )
+
+
+def _cancel_voiceover_job(job_id: str) -> tuple[dict | None, str | None]:
+    return voiceover_jobs.cancel_voiceover_job(_voiceover_job_services(), job_id)
+
+
+def _get_voiceover_job(job_id: str) -> dict | None:
+    return voiceover_jobs.get_voiceover_job(_voiceover_job_services(), job_id)
 
 
 def _reserve_final_review_project(project: str) -> bool:
@@ -1683,6 +2102,18 @@ def _get_final_review_job(job_id: str) -> dict | None:
     return final_review_jobs.get_final_review_job(_final_review_job_services(), job_id)
 
 
+def _get_latest_final_review_job(project: str) -> dict | None:
+    return final_review_jobs.get_latest_final_review_job(_final_review_job_services(), project)
+
+
+def _cancel_final_review_job(job_id: str) -> tuple[dict | None, str | None]:
+    return final_review_jobs.cancel_final_review_job(_final_review_job_services(), job_id)
+
+
+def _load_persisted_final_review_job(project: str) -> dict | None:
+    return final_review_jobs.load_persisted_final_review_job(_final_review_job_services(), project)
+
+
 def _update_final_review_job(job_id: str, **updates) -> dict | None:
     return final_review_jobs.update_final_review_job(
         _final_review_job_services(), job_id, **updates
@@ -1698,6 +2129,7 @@ def _run_final_review_job(
     backend: str | None,
     model: str | None,
     source_sequence: dict,
+    cloud_options: dict | None = None,
 ) -> None:
     final_review_jobs.run_final_review_job(
         _final_review_job_services(),
@@ -1708,17 +2140,22 @@ def _run_final_review_job(
         backend=backend,
         model=model,
         source_sequence=source_sequence,
+        cloud_options=cloud_options,
     )
 
 
-def _record_final_review_iteration(project: str, job: dict, corrections: list[dict]) -> dict:
+def _record_final_review_iteration(
+    project: str, job: dict, corrections: list[dict], request_id: str = ""
+) -> dict:
     return final_review_jobs.record_final_review_iteration(
-        _final_review_job_services(), project, job, corrections
+        _final_review_job_services(), project, job, corrections, request_id
     )
 
 
 register_stage2_routes(app, sys.modules[__name__])
+register_translated_sync_routes(app, sys.modules[__name__])
 register_final_review_routes(app, sys.modules[__name__])
+register_voiceover_routes(app, sys.modules[__name__])
 _expose_registered_views(
     "stage2_sync_sources",
     "stage2_sync_source_audio",

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from functools import wraps
+from decimal import Decimal, InvalidOperation
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -12,8 +14,34 @@ import wave
 
 from flask import Flask, Response, jsonify, request, send_from_directory
 
+from api_final_review_jobs import canonical_decimal_string
+from cost_budget import LLM_TTS_ENV_NAMES, CostGuardConfig
 from export_naming import xml_export_filename
-from stage_common import _scenario_revision_matches, _timeline_is_current
+from stage2.cloud_asr import (
+    DEFAULT_OVERLAP_SEC,
+    CloudAudioAsrError,
+    _probe_duration as probe_media_duration,
+    plan_cloud_chunks,
+    resolve_chunk_minutes,
+)
+from sync_asr_phase import _cloud_index_is_outdated, index_coverage_report
+from stage2.whisper_runner import WhisperUnavailableError, resolve_backend
+from stage2.assembly_plan import build_assembly_plan
+from stage2.timeline_parser import is_host_standup
+from voiceover.readiness import load_active_published, recording_files
+from stage_common import (
+    TIMELINE_MATCHES_CHANGED_ERROR,
+    _timeline_is_current,
+    _timeline_matches_are_current,
+    _timeline_voiceover_is_current,
+    TIMELINE_VOICEOVER_CHANGED_ERROR,
+    classify_sync_matches,
+    current_sync_matches,
+    is_life_match,
+    life_text_sha256,
+    sync_matches_fingerprint,
+    unit_text_sha256,
+)
 
 if TYPE_CHECKING:
     from stage2.sync_models import SyncMatch
@@ -270,6 +298,117 @@ def _stage2_sync_source_words(services: ModuleType, source_id: str):
     )
 
 
+def _sync_audio_duration(audio_path: Path, source_id: str) -> float:
+    """Duration for the cloud cost preflight.
+
+    Canonical sync WAVs use the fast ``wave`` path.  Review media may point
+    ``guide_audio`` at a viewing video (e.g. .mpg) that execution decodes via
+    ffmpeg, so a non-WAV file falls back to the same ffprobe the cloud adapter
+    uses.  The result is frozen into the job options and is authoritative.
+    """
+    try:
+        with wave.open(str(audio_path), "rb") as stream:
+            duration_sec = stream.getnframes() / float(stream.getframerate())
+    except (EOFError, wave.Error):
+        try:
+            duration_sec = probe_media_duration(audio_path)
+        except (CloudAudioAsrError, OSError, ValueError) as exc:
+            raise ValueError(f"cannot determine media duration for {source_id}: {exc}") from exc
+    except (OSError, ZeroDivisionError) as exc:
+        raise ValueError(f"invalid sync WAV for {source_id}: {exc}") from exc
+    if not math.isfinite(duration_sec) or duration_sec <= 0:
+        raise ValueError(f"sync audio duration must be positive for {source_id}")
+    return duration_sec
+
+
+def _selected_sync_sources(
+    sources: list[Any], source_ids: tuple[str, ...], source_scope: str
+) -> list[Any]:
+    return [
+        source
+        for source in sources
+        if not (source_scope == "review_media" and source.source_kind != "review_media")
+        and not (source_ids and source.id not in source_ids)
+    ]
+
+
+def _sync_cloud_preflight(
+    services: ModuleType,
+    paths: dict[str, Path],
+    sources: list[Any],
+    *,
+    source_ids: tuple[str, ...],
+    source_scope: str,
+    force_transcribe: bool,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Freeze the duration and chunk inputs for every selected cloud dispatch."""
+    guard = CostGuardConfig.from_environ(os.environ)
+    try:
+        overlap_sec = float(os.getenv("SYNC_CLOUD_ASR_OVERLAP_SEC", "").strip())
+    except ValueError:
+        overlap_sec = DEFAULT_OVERLAP_SEC
+    chunk_minutes = resolve_chunk_minutes()
+    current_cloud_mapping = services._transcription_config(
+        backend="cloud-audio", model=None, language="ru"
+    ).get("cloud_timestamp_mapping")
+    estimate = Decimal("0")
+    source_options: dict[str, Any] = {}
+    for source in _selected_sync_sources(sources, source_ids, source_scope):
+        try:
+            audio_path = services._resolve_sync_audio_path(source, paths)
+        except ValueError:
+            continue  # The worker retains its existing per-source diagnostics.
+        if not audio_path.is_file():
+            continue
+        audio_signature = services._audio_cache_signature(audio_path)
+        index_path = services._word_index_path(paths, source.id)
+        if not force_transcribe and index_path.is_file():
+            try:
+                index = services.load_word_index(index_path, source.id)
+            except (OSError, TypeError, ValueError):
+                pass
+            else:
+                # Execution adopts legacy indexes before checking their audio.
+                if not isinstance(index.metadata.get(services._TRANSCRIPTION_CACHE_KEY), dict):
+                    continue
+                if services._word_index_audio_matches(
+                    index,
+                    audio_path,
+                    audio_signature=audio_signature,
+                ) and not _cloud_index_is_outdated(
+                    index.metadata.get(services._TRANSCRIPTION_CACHE_KEY),
+                    current_cloud_mapping,
+                    index_coverage_report(index),
+                ):
+                    # Same rule as execution (sync_asr_phase): outdated
+                    # generated cloud indexes are retranscribed, so they
+                    # must be budgeted here as well.
+                    continue
+        duration_sec = _sync_audio_duration(audio_path, source.id)
+        chunks = plan_cloud_chunks(duration_sec, chunk_minutes, overlap_sec)
+        estimate += sum(
+            (
+                Decimal(str(end - start)) * guard.cloud_asr_usd_per_minute / Decimal("60")
+                for start, end in chunks
+            ),
+            Decimal("0"),
+        )
+        source_options[source.id] = {
+            "duration_sec": duration_sec,
+            "chunk_minutes": chunk_minutes,
+            "overlap_sec": overlap_sec,
+            "max_cost_usd": str(guard.max_usd_per_job),
+            "usd_per_minute_estimate": str(guard.cloud_asr_usd_per_minute),
+            "audio_signature": audio_signature,
+        }
+    if guard.max_usd_per_job > 0 and estimate > guard.max_usd_per_job:
+        raise OverflowError("estimated cloud ASR cost exceeds the job cost limit")
+    return {
+        "estimated_cost_usd": canonical_decimal_string(estimate),
+        "cost_limit_usd": float(guard.max_usd_per_job),
+    }, source_options
+
+
 def _stage2_sync_job_start(services: ModuleType):
     payload = request.get_json(silent=True) or {}
     try:
@@ -289,6 +428,9 @@ def _stage2_sync_job_start(services: ModuleType):
     asr_engine = str(payload.get("asr_engine") or "local").strip().lower()
     if asr_engine not in {"local", "cloud"}:
         return services._json_error("asr_engine должен быть 'local' или 'cloud'", 400)
+    audio_verify = payload.get("audio_verify")
+    if audio_verify is not None and not isinstance(audio_verify, bool):
+        return services._json_error("audio_verify must be true or false", 400)
     try:
         sources = services.SyncSourceStore(paths["sync_sources"]).list()
     except ValueError as exc:
@@ -319,19 +461,23 @@ def _stage2_sync_job_start(services: ModuleType):
         return services._json_error("search_window_sec must be a positive number", 400)
     if search_window_sec <= 0:
         return services._json_error("search_window_sec must be a positive number", 400)
-    if not services._reserve_sync_project(project):
-        return services._json_error(f"sync job already active for project {project}", 409)
-
     backend = str(payload.get("backend")).strip() if payload.get("backend") is not None else None
     if asr_engine == "cloud" and not backend:
         # "cloud" is the UI-facing engine choice; "backend" stays available
         # for explicit low-level overrides (tests/tooling) and wins when set.
         backend = "cloud-audio"
-    uses_cloud_backend = asr_engine == "cloud" or str(backend or "").lower() in {
-        "cloud",
-        "cloud-audio",
-        "openrouter",
-    }
+    backend = str(backend or os.getenv("SYNC_WHISPER_BACKEND", "auto")).strip().lower() or "auto"
+    try:
+        # Freeze auto-selection and aliases before queueing, so a later
+        # environment change cannot select a different backend in the worker.
+        backend = resolve_backend(backend)
+    except WhisperUnavailableError:
+        # Durable indexes need no installed ASR backend. Keep the explicit
+        # local selector; the worker resolves it only if transcription is needed.
+        pass
+    except ValueError as exc:
+        return services._json_error(str(exc), 400)
+    uses_cloud_backend = backend == "cloud-audio"
     # ``model`` is the legacy/local Whisper model-size field from the UI
     # ("small", "medium", ...).  It is not a cloud provider model ID; using
     # it for Cloud ASR makes the provider reject every transcription.  Keep
@@ -342,8 +488,71 @@ def _stage2_sync_job_start(services: ModuleType):
         else None
     )
 
+    # The pipeline works from WAV for both backends: decode review media
+    # (e.g. .mpg) into the canonical sync WAV before preflight and the worker.
+    try:
+        for source in _selected_sync_sources(sources, source_ids, source_scope):
+            services._ensure_sync_wav(source, paths)
+    except (OSError, TypeError, ValueError) as exc:
+        return services._json_error(str(exc), 400)
+
+    budget_fields: dict[str, Any] = {"estimated_cost_usd": "0", "cost_limit_usd": 0.0}
+    cloud_source_options: dict[str, Any] | None = None
+    if uses_cloud_backend:
+        try:
+            budget_fields, cloud_source_options = _sync_cloud_preflight(
+                services,
+                paths,
+                sources,
+                source_ids=source_ids,
+                source_scope=source_scope,
+                force_transcribe=bool(payload.get("force_transcribe", False)),
+            )
+        except OverflowError as exc:
+            return services._json_error(str(exc), 409)
+        except (OSError, TypeError, ValueError) as exc:
+            return services._json_error(str(exc), 400)
+    else:
+        # Report a valid configured cap without validating cloud-only settings
+        # for a local job, matching final-review status behavior.
+        try:
+            local_limit = Decimal(os.getenv("ROUGH_CUT_MAX_USD_PER_JOB", "").strip() or "0")
+            if local_limit.is_finite() and local_limit >= 0:
+                budget_fields["cost_limit_usd"] = float(local_limit)
+        except InvalidOperation:
+            pass
+    if not services._reserve_sync_project(project):
+        active_owner = None
+        for registry in services.iter_job_registries():
+            with registry.lock:
+                if project in registry.active_projects:
+                    active_owner = registry.label
+                    break
+        if active_owner is None:
+            message = (
+                f"Для проекта {project} уже выполняется задача. "
+                "Дождитесь её завершения и повторите запуск синхронизации СНХ."
+            )
+        else:
+            message = (
+                f"Для проекта {project} уже выполняется задача {active_owner}. "
+                "Дождитесь её завершения и повторите запуск синхронизации СНХ."
+            )
+        return services._json_error(message, 409)
+
     try:
         job = services._create_sync_job(project)
+        services._update_sync_job(
+            job["id"],
+            **budget_fields,
+            cost_usd=0.0,
+            reserved_cost_usd=0.0,
+            cost_pending=False,
+            cloud_source_options=cloud_source_options,
+            # Frozen like the ASR options: later environment edits do not change
+            # the budget of a queued job. Validated by the worker.
+            llm_cost_env={name: os.environ.get(name, "") for name in LLM_TTS_ENV_NAMES},
+        )
         worker = services.threading.Thread(
             target=services._run_sync_job,
             kwargs={
@@ -359,6 +568,7 @@ def _stage2_sync_job_start(services: ModuleType):
                 "source_scope": source_scope,
                 "force_transcribe": bool(payload.get("force_transcribe", False)),
                 "search_window_sec": search_window_sec,
+                "audio_verify": audio_verify,
             },
             daemon=True,
         )
@@ -405,7 +615,7 @@ def _stage2_sync_job_cancel(services: ModuleType, job_id: str):
         )
         snapshot = dict(job)
     services._persist_sync_job(snapshot)
-    return jsonify({"ok": True, "result": snapshot}), 202
+    return jsonify({"ok": True, "result": services._sync_job_with_live_summary(snapshot)}), 202
 
 
 def _stage2_sync_job_status_alias(services: ModuleType):
@@ -434,6 +644,14 @@ def _stage2_sync_job_status_alias(services: ModuleType):
     return jsonify({"ok": True, "result": services._sync_job_with_live_summary(latest)})
 
 
+def _confirmed_parent_ids(
+    matches: list[SyncMatch], normalization: dict, source_ids: set[str] | None = None
+) -> set[str]:
+    """Ids of confirmed matches valid for the normalization (older revisions carried over)."""
+    accepted, _stale, _stale_confirmed = classify_sync_matches(matches, normalization, source_ids)
+    return {item.segment_id for item in accepted if item.status == "confirmed"}
+
+
 def _stage2_sync_matches(services: ModuleType, block_uid: str | None = None):
     payload = request.get_json(silent=True) or {}
     raw_project = request.args.get("project") if request.method == "GET" else payload.get("project")
@@ -446,37 +664,46 @@ def _stage2_sync_matches(services: ModuleType, block_uid: str | None = None):
     try:
         if request.method == "GET":
             matches = match_store.list()
+            stale_confirmation_ids: list[str] = []
+            stale_life_ids: list[str] = []
             confirmed, _reason = services._confirmed_normalization(project)
             normalization_document = confirmed or services._read_json_safe(paths["normalized"])
             if isinstance(normalization_document.get("blocks"), list):
+                # LIFE units are storable (manual assignment) but never auto-matched.
                 confirmed_blocks = [
                     block
                     for block in normalization_document.get("blocks", [])
-                    if str(block.get("type") or "").lower() in {"sync", "host"}
+                    if str(block.get("type") or "").lower() in {"sync", "host", "life"}
                 ]
+                source_ids = {item.id for item in source_store.list()}
+                life_ids = {item.segment_id for item in matches if is_life_match(item)}
                 valid_ids = {
                     str(unit.get("segment_id") or "")
-                    for unit in services._sync_alignment_units(confirmed_blocks)
+                    for unit in services._sync_alignment_units(
+                        confirmed_blocks,
+                        preserve_whole_uids=_confirmed_parent_ids(
+                            matches, normalization_document, source_ids
+                        ),
+                        include_host_standup=True,
+                    )
                     if str(unit.get("segment_id") or "")
                 }
-                revision = normalization_document.get("revision")
-                scenario_revision_id = normalization_document.get("scenario_revision_id")
-                matches = [
-                    item
-                    for item in matches
-                    if item.segment_id in valid_ids
-                    and item.metadata.get("normalization_revision") in (None, "", revision)
-                    and _scenario_revision_matches(
-                        item.metadata.get("scenario_revision_id"),
-                        scenario_revision_id,
-                    )
-                ]
+                # One shared decision (revision filter + confirmation carry-over by text hash).
+                matches, _stale, stale_confirmation_ids = classify_sync_matches(
+                    matches, normalization_document, source_ids
+                )
+                stale_life_ids = [item for item in stale_confirmation_ids if item in life_ids]
+                matches = [item for item in matches if item.segment_id in valid_ids]
             return jsonify(
                 {
                     "ok": True,
                     "result": {
                         "project": project,
                         "matches": [services._match_api_dict(item) for item in matches],
+                        # Manual confirmations dropped because the unit text changed (or the
+                        # source is gone); ``stale_life_assignments`` is the LIFE subset.
+                        "stale_confirmations": stale_confirmation_ids,
+                        "stale_life_assignments": stale_life_ids,
                         **services._sync_summary(matches),
                     },
                 }
@@ -499,11 +726,18 @@ def _stage2_sync_matches(services: ModuleType, block_uid: str | None = None):
         confirmed_blocks = [
             block
             for block in confirmed.get("blocks", [])
-            if str(block.get("type") or "").lower() in {"sync", "host"}
+            if str(block.get("type") or "").lower() in {"sync", "host", "life"}
         ]
+        stored_matches = match_store.list()
         valid_units = {
             str(unit.get("segment_id") or ""): unit
-            for unit in services._sync_alignment_units(confirmed_blocks)
+            for unit in services._sync_alignment_units(
+                confirmed_blocks,
+                preserve_whole_uids=_confirmed_parent_ids(
+                    stored_matches, confirmed, {item.id for item in source_store.list()}
+                ),
+                include_host_standup=True,
+            )
             if str(unit.get("segment_id") or "")
         }
         sources_by_id = {item.id: item for item in source_store.list()}
@@ -516,6 +750,7 @@ def _stage2_sync_matches(services: ModuleType, block_uid: str | None = None):
             for update in updates:
                 values = dict(update)
                 values.pop("project", None)
+                selected_cue_id = values.pop("document_cue_id", None)
                 segment_id = str(
                     block_uid or values.get("block_uid") or values.get("segment_id") or ""
                 ).strip()
@@ -523,7 +758,7 @@ def _stage2_sync_matches(services: ModuleType, block_uid: str | None = None):
                     raise ValueError("block_uid (segment_id) is required")
                 if segment_id not in valid_units:
                     raise ValueError(
-                        f"segment_id is not a confirmed sync/host fragment: {segment_id}"
+                        f"segment_id is not a confirmed sync/host/life fragment: {segment_id}"
                     )
                 supplied_segment_id = str(values.get("segment_id") or segment_id).strip()
                 if supplied_segment_id != segment_id:
@@ -544,15 +779,126 @@ def _stage2_sync_matches(services: ModuleType, block_uid: str | None = None):
                 metadata["normalization_revision"] = revision
                 metadata["scenario_revision_id"] = scenario_revision_id
                 unit = valid_units[segment_id]
+                # A host stand-up stub is assigned by hand exactly like a LIFE insert.
+                is_life_unit = str(
+                    unit["block"].get("type") or ""
+                ).lower() == "life" or is_host_standup(unit["block"])
+                # The server owns block_type: it follows the unit, never the client.
+                metadata.pop("block_type", None)
+                metadata.pop("life_text_sha256", None)
+                metadata.pop("unit_text_sha256", None)
+                if is_life_unit:
+                    metadata["block_type"] = "life"
                 metadata["parent_block_uid"] = str(unit.get("parent_block_uid") or segment_id)
                 metadata["fragment_index"] = int(unit.get("fragment_index") or 0)
                 metadata["fragment_count"] = int(unit.get("fragment_count") or 1)
                 metadata["manual_updated_at"] = services._utc_now_iso()
+                # The user has looked at the match: the "check boundaries after retime" flag is done.
+                for key in ("retime_pending_review", "retime_review_for", "retime_review_at"):
+                    metadata.pop(key, None)
                 merged["metadata"] = metadata
+                unassign_life = is_life_unit and str(merged.get("status") or "") == "not_found"
+                if unassign_life:
+                    # "Снять материал": the assignment is dropped, the segment is a stub again.
+                    merged.update(source_id="", source_in_sec=None, source_out_sec=None)
                 source_id = str(merged.get("source_id") or "")
                 if source_id and source_id not in source_ids:
                     raise ValueError(f"unknown sync source: {source_id}")
+                if (
+                    current
+                    and current.strategy in {"translated_docx", "translated_semantic"}
+                    and merged.get("status") == "confirmed"
+                ):
+                    from translated_sync.service import load_transcript
+
+                    candidates = [
+                        (
+                            current.source_id,
+                            current.source_in_sec,
+                            current.source_out_sec,
+                            current.metadata.get("document_cue_id"),
+                        )
+                    ]
+                    candidates += [
+                        (a.source_id, a.source_in_sec, a.source_out_sec, a.document_cue_id)
+                        for a in current.alternatives
+                    ]
+                    imported_cues = (load_transcript(paths, source_id) or {}).get("cues", [])
+                    current_cue_ids = {cue["id"] for cue in imported_cues}
+                    eligible = [
+                        (sid, start, end, cid)
+                        for sid, start, end, cid in candidates
+                        if sid == source_id and cid in current_cue_ids
+                    ]
+                    if selected_cue_id is None:
+                        exact = [
+                            item
+                            for item in eligible
+                            if item[1] == merged.get("source_in_sec")
+                            and item[2] == merged.get("source_out_sec")
+                        ]
+                        selected_cue_id = exact[0][3] if len(exact) == 1 else None
+                    elif not isinstance(selected_cue_id, str) or not any(
+                        item[3] == selected_cue_id for item in eligible
+                    ):
+                        raise ValueError("invalid or stale document cue id")
+                    cue = (
+                        next((c for c in imported_cues if c.get("id") == selected_cue_id), None)
+                        if selected_cue_id
+                        else None
+                    )
+                    if selected_cue_id and not cue:
+                        raise ValueError("invalid or stale document cue id")
+                    for key in (
+                        "document_cue_id",
+                        "origin_index",
+                        "approximate",
+                        "original_text",
+                        "cue_speaker",
+                        "raw_start_tc",
+                        "raw_end_tc",
+                        "explicit_end",
+                    ):
+                        metadata.pop(key, None)
+                    if cue:
+                        metadata.update(
+                            document_cue_id=cue["id"],
+                            origin_index=cue["origin_index"],
+                            approximate=cue["approximate"],
+                            original_text=cue["original_text"],
+                            cue_speaker=cue["speaker"],
+                            raw_start_tc=cue.get("raw_start_tc"),
+                            raw_end_tc=cue.get("raw_end_tc"),
+                            explicit_end=cue.get("explicit_end"),
+                        )
+                        metadata.pop("document_cue_unbound", None)
+                        merged["matched_text"] = cue["russian_text"]
+                    else:
+                        metadata["document_cue_unbound"] = True
+                    merged["metadata"] = metadata
                 match = services.SyncMatch.from_dict(merged)
+                if unassign_life:
+                    stored_by_id.pop(segment_id, None)
+                    saved.append(match)
+                    continue
+                if is_life_unit:
+                    # LIFE is assigned by hand only: confirmed, a source and a real range.
+                    if (
+                        match.status != "confirmed"
+                        or not match.source_id
+                        or match.source_in_sec is None
+                        or match.source_out_sec is None
+                        or not 0 <= match.source_in_sec < match.source_out_sec
+                    ):
+                        raise ValueError(
+                            "life requires status=confirmed, source_id and "
+                            "source_in_sec < source_out_sec"
+                        )
+                    match.metadata["life_text_sha256"] = life_text_sha256(unit.get("text"))
+                if match.status == "confirmed":
+                    # A manual confirmation survives a revision bump only while the unit
+                    # text stays the same.
+                    match.metadata["unit_text_sha256"] = unit_text_sha256(unit.get("text"))
                 source = sources_by_id.get(match.source_id)
                 if (
                     source
@@ -600,6 +946,11 @@ def _stage2_timeline(services: ModuleType):
             "timeline_rebuild_required: нормализация изменилась после сборки таймлайна",
             409,
         )
+    _source_store, match_store = services._sync_stores(paths)
+    if not _timeline_matches_are_current(timeline, confirmed, match_store):
+        return services._json_error(TIMELINE_MATCHES_CHANGED_ERROR, 409)
+    if not _timeline_voiceover_is_current(timeline, confirmed, paths):
+        return services._json_error(TIMELINE_VOICEOVER_CHANGED_ERROR, 409)
     return jsonify({"ok": True, "result": timeline})
 
 
@@ -662,22 +1013,8 @@ def _stage2_build(services: ModuleType):
         source_store, match_store = services._sync_stores(paths)
         sources = source_store.list()
         stored_matches = match_store.list()
-        normalization_revision = normalization.get("revision")
-        scenario_revision_id = normalization.get("scenario_revision_id")
-        stale_match_ids: list[str] = []
-        current_matches: list[SyncMatch] = []
-        for match in stored_matches:
-            match_revision = match.metadata.get("normalization_revision")
-            if match_revision not in (None, "", normalization_revision):
-                stale_match_ids.append(match.segment_id)
-                continue
-            if not _scenario_revision_matches(
-                match.metadata.get("scenario_revision_id"),
-                scenario_revision_id,
-            ):
-                stale_match_ids.append(match.segment_id)
-                continue
-            current_matches.append(match)
+        current_matches, stale_match_ids = current_sync_matches(stored_matches, normalization)
+        published_voiceover = load_active_published(paths, normalization)
         timeline = services.parse_normalized_timeline(
             normalization=normalization,
             speaker_dir=speaker_dir,
@@ -686,6 +1023,8 @@ def _stage2_build(services: ModuleType):
             fps=fps,
             sync_matches={item.segment_id: item for item in current_matches},
             sync_sources={item.id: item for item in sources},
+            recorded_voiceover=published_voiceover,
+            recording_files=recording_files(paths, published_voiceover),
         )
     except ValueError as exc:
         return services._json_error(str(exc), 400)
@@ -738,6 +1077,7 @@ def _stage2_build(services: ModuleType):
     timeline_payload = timeline.to_dict()
     timeline_payload["normalization_revision"] = normalization.get("revision")
     timeline_payload["scenario_revision_id"] = str(normalization.get("scenario_revision_id") or "")
+    timeline_payload["sync_matches_fingerprint"] = sync_matches_fingerprint(current_matches)
     services._atomic_write_json_file(timeline_path, timeline_payload)
 
     zk_count = sum(1 for s in timeline.segments if s.type == "zk")
@@ -746,13 +1086,17 @@ def _stage2_build(services: ModuleType):
     life_count = sum(1 for s in timeline.segments if s.type == "life")
     tech_count = sum(1 for s in timeline.segments if s.type == "tech")
     zk_missing_wav = [s.id for s in timeline.segments if s.type == "zk" and not s.wav_path]
-    sync_segments = [s for s in timeline.segments if s.type in {"snh", "host"}]
-    matched_count = sum(
-        s.match_status in {"auto_matched", "confirmed"} and s.source_out_sec > s.source_in_sec
-        for s in sync_segments
-    )
-    review_count = sum(s.match_status == "needs_review" for s in sync_segments)
-    unmatched_count = len(sync_segments) - matched_count - review_count
+    # Counters derive from the assembly plan so the build response, the plan and the
+    # placeholder report share one classifier (stage_common.placeholder_reason).
+    plan_summary = build_assembly_plan(timeline_payload, media_mapping=None)["summary"]
+    by_reason = plan_summary["placeholders"]["by_reason"]
+
+    def _reason_segments(*reasons: str) -> int:
+        return sum(int(by_reason.get(reason, {}).get("segments", 0)) for reason in reasons)
+
+    review_count = _reason_segments("needs_review")
+    unmatched_count = _reason_segments("not_found", "asr_failed", "no_speaker", "no_file")
+    matched_count = max(0, snh_count + host_count - review_count - unmatched_count)
 
     return jsonify(
         {
@@ -771,6 +1115,7 @@ def _stage2_build(services: ModuleType):
                 "matched": matched_count,
                 "review": review_count,
                 "unmatched": unmatched_count,
+                "plan_summary": plan_summary,
                 "sync_summary": {
                     "matched": matched_count,
                     "review": review_count,
@@ -820,6 +1165,11 @@ def _stage2_export_xml(services: ModuleType):
             "timeline_rebuild_required: нормализация изменилась после сборки таймлайна",
             409,
         )
+    _source_store, match_store = services._sync_stores(paths)
+    if not _timeline_matches_are_current(data, confirmed, match_store):
+        return services._json_error(TIMELINE_MATCHES_CHANGED_ERROR, 409)
+    if not _timeline_voiceover_is_current(data, confirmed, paths):
+        return services._json_error(TIMELINE_VOICEOVER_CHANGED_ERROR, 409)
 
     from stage2.models import FullTimeline
 
@@ -827,6 +1177,9 @@ def _stage2_export_xml(services: ModuleType):
         tl = FullTimeline.from_dict(data)
     except (TypeError, ValueError) as exc:
         return services._json_error(f"invalid full_timeline.json: {exc}", 500)
+
+    if any(segment.translation_audio for segment in tl.segments):
+        return services._json_error("Translated audio requires final Stage 3 export", 409)
 
     try:
         xml_str = services.build_xml(tl)

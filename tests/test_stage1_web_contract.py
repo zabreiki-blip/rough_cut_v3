@@ -28,11 +28,17 @@ def test_restored_tts_job_rehydrates_every_resume_control() -> None:
     assert "restoreTtsControls(response.result);" in STAGE1_JS
 
 
+def test_tts_style_degradation_is_surfaced_in_live_panel() -> None:
+    assert 'id="live_style_warning"' in PROJECT_HTML
+    assert "state.style_degraded_ids" in STAGE1_JS
+    assert "result.style_degraded" in STAGE1_JS
+    assert ".live-warning" in STAGE1_CSS
+
+
 def test_tts_menu_uses_openrouter_models_and_style_direction() -> None:
     assert '<option value="gemini"' not in PROJECT_HTML
-    assert "OpenRouter · MAI-Voice-2" in PROJECT_HTML
-    assert "Gemini 2.5 Flash TTS" not in PROJECT_HTML
-    assert "OpenRouter · Gemini 3.1 Flash TTS" in PROJECT_HTML
+    assert "for model in defaults.tts_models" in PROJECT_HTML
+    assert 'data-style="{{ model.style }}"' in PROJECT_HTML
     assert 'id="tts_style"' in PROJECT_HTML
     assert "tts_model: f.tts_model || null" in STAGE1_JS
     assert "tts_style: f.tts_style" in STAGE1_JS
@@ -73,7 +79,11 @@ def test_stage3_headless_media_scan_contract() -> None:
     assert "/stage3/jobs/status?project=" in STAGE1_JS
     assert "stage3PollTimer = window.setTimeout" in STAGE1_JS
     assert "stage3JobRunning" in STAGE1_JS
-    assert 'async function exportTimelineXml() {\n  return startStage3Job("prepare");' in STAGE1_JS
+    assert (
+        "export async function exportTimelineXml() {" in STAGE1_JS
+        and "confirmExportSummary()" in STAGE1_JS
+        and 'return startStage3Job("prepare");' in STAGE1_JS
+    )
     assert "function exportTimelineXml()" in STAGE1_JS
     assert "ids.btn_export_xml.href" not in STAGE1_JS
     assert "stage3MediaScanAttempted" in STAGE1_JS
@@ -212,7 +222,7 @@ def test_native_confirm_is_replaced_with_custom_confirm_dialog() -> None:
     assert 'acceptBtn.classList.toggle("danger", Boolean(danger));' in STAGE1_JS
     assert "if (acceptBtn.disabled) return;" in STAGE1_JS
     assert "acceptBtn.disabled = true;" in STAGE1_JS
-    assert STAGE1_JS.count("await confirmDialog({") == 6
+    assert STAGE1_JS.count("await confirmDialog({") == 9
 
 
 def test_asr_metrics_panel_reports_engine_cost_and_timestamp_precision() -> None:
@@ -256,3 +266,70 @@ def test_stage1_entry_point_is_loaded_as_module_without_native_confirm() -> None
     assert '<script type="module" src="' in PROJECT_HTML
     assert "stage1.js" in PROJECT_HTML
     assert "window.confirm(" not in STAGE1_JS
+
+
+def test_project_page_has_scroll_jump_buttons_and_module() -> None:
+    scroll_js = (ROOT / "src" / "static" / "scroll_jump.js").read_text(encoding="utf-8")
+    assert 'id="btn_scroll_top"' in PROJECT_HTML
+    assert 'id="btn_scroll_bottom"' in PROJECT_HTML
+    assert 'aria-label="Прокрутить страницу в начало"' in PROJECT_HTML
+    assert 'aria-label="Прокрутить страницу в конец"' in PROJECT_HTML
+    assert "filename='scroll_jump.js'" in PROJECT_HTML
+    assert "export function computeVisibility" in scroll_js
+    assert "prefers-reduced-motion" in scroll_js
+    assert ".scroll-jump-btn:focus-visible" in STAGE1_CSS
+
+
+def test_scroll_jump_logic_in_node_runtime() -> None:
+    import shutil
+    import subprocess
+
+    import pytest
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not available")
+    result = subprocess.run(
+        [node, str(ROOT / "tests" / "scroll_jump_test.cjs")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_normalization_manual_review_controls_are_wired() -> None:
+    for element_id in (
+        "normalization_confirm_summary",
+        "normalization_group_bar",
+        "norm_selected_count",
+        "btn_norm_group_review",
+        "btn_norm_group_clear",
+    ):
+        assert f'id="{element_id}"' in PROJECT_HTML
+        assert f'el("{element_id}")' in STAGE1_JS
+    assert '"/stage1/normalization/confirm/preview"' in STAGE1_JS
+    assert "preview.validation" in STAGE1_JS
+    assert "err?.payload?.issues" in STAGE1_JS
+    for action in ("add-fragment", "delete-fragment", "split-fragment", "goto-scene"):
+        assert f'data-action="{action}"' in STAGE1_JS
+    assert ".normalization-confirm-summary" in STAGE1_CSS
+    assert ".normalization-group-bar" in STAGE1_CSS
+
+
+def test_normalization_history_controls_are_wired() -> None:
+    for element_id in (
+        "btn_normalization_history",
+        "btn_normalization_history_close",
+        "normalization_history_panel",
+        "normalization_history_list",
+        "normalization_history_diff",
+    ):
+        assert f'id="{element_id}"' in PROJECT_HTML
+        assert f'el("{element_id}")' in STAGE1_JS
+    assert "История разбора" in PROJECT_HTML
+    assert "/stage1/normalization/history" in STAGE1_JS
+    assert "/restore" in STAGE1_JS and "/diff" in STAGE1_JS
+    # Rollback is confirmed in the app dialog, never with native browser popups.
+    assert "restoreNormalizationSnapshot" in STAGE1_JS
+    assert "window.confirm" not in STAGE1_JS and "alert(" not in STAGE1_JS

@@ -6,6 +6,7 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .ruff_cache/
+/.cache/
 .coverage
 coverage.xml
 .DS_Store
@@ -33,3 +34,12 @@ artifacts/
 
 # Local CEP debug configuration
 cep/.debug
+
+# Local kilo planning scratch files
+.kilo/plans/
+
+# Isolated Codex worktrees
+.worktrees/
+
+# Codex SDD workspace and generated task reports
+.superpowers/

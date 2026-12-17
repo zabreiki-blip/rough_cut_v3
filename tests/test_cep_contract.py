@@ -5,6 +5,13 @@ import re
 HOST = (Path(__file__).parents[1] / "cep" / "host.jsx").read_text(encoding="utf-8")
 PANEL = (Path(__file__).parents[1] / "cep" / "js" / "main.js").read_text(encoding="utf-8")
 HTML = (Path(__file__).parents[1] / "cep" / "index.html").read_text(encoding="utf-8")
+MANIFEST = (Path(__file__).parents[1] / "cep" / "CSXS" / "manifest.xml").read_text(encoding="utf-8")
+
+
+def test_premiere_host_range_is_explicit_and_conservative() -> None:
+    """Do not claim compatibility with unknown future Premiere major releases."""
+    assert '<Host Name="PPRO" Version="[14.0,25.9]" />' in MANIFEST
+    assert "99.9" not in MANIFEST
 
 
 def test_project_picker_loads_existing_backend_projects() -> None:
@@ -248,3 +255,24 @@ def test_panel_literal_dom_references_have_matching_elements() -> None:
 def test_panel_has_no_workstation_specific_defaults() -> None:
     assert "/Users/mac/" not in PANEL
     assert '|| "BRIK"' not in PANEL
+
+
+def test_final_review_recovery_controls_and_routes() -> None:
+    assert 'id="retryFinalReview"' in HTML
+    assert 'id="cancelFinalReview"' in HTML
+    assert 'id="finalReviewCost"' in HTML
+    assert '"/stage2/final-review/latest?project="' in PANEL
+    assert '"/stage2/final-review/estimate"' in PANEL
+    assert "confirmed_estimate_usd" in PANEL
+    assert "request_id" in PANEL
+    assert "function cancelFinalReview(" in PANEL
+    for status in (
+        "queued",
+        "running",
+        "completed",
+        "failed",
+        "interrupted",
+        "cancelling",
+        "cancelled",
+    ):
+        assert re.search(rf"\b{status}:\s*\"", PANEL)

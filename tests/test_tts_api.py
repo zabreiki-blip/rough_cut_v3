@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 import wave
 from unittest.mock import patch
@@ -43,6 +44,24 @@ class TtsCoordinationTests(unittest.TestCase):
 
     def _job_payload(self) -> dict:
         return {"project": "demo", "dry_run": True}
+
+    def test_project_dashboard_offers_updated_tts_catalog(self) -> None:
+        with patch.dict("os.environ", {"OPENROUTER_TTS_MODEL": "microsoft/mai-voice-2"}):
+            response = self.client.get("/project/demo")
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        for slug in (
+            "microsoft/mai-voice-2.1",
+            "microsoft/mai-voice-2.1-flash",
+            "google/gemini-3.8-flash-tts",
+            "google/gemini-3.8-flash-lite-tts",
+            "qwen/qwen-audio-3.1-tts-flash",
+            "heygen/heygen-voice-1-turbo",
+            "heygen/heygen-voice-1-turbo:free",
+        ):
+            self.assertIn(f'<option value="{slug}"', html)
+        self.assertNotIn('<option value="microsoft/mai-voice-2"', html)
+        self.assertNotIn('<option value="google/gemini-3.1-flash-tts-preview"', html)
 
     def test_queued_job_reserves_project_atomically(self) -> None:
         with (
@@ -184,7 +203,7 @@ class TtsCoordinationTests(unittest.TestCase):
         self.assertEqual(job["prepared_path"], str(prepared))
         self.assertEqual(job["speaker_dir"], str(speaker))
         self.assertEqual(job["provider"], "openrouter")
-        self.assertEqual(job["tts_model"], "google/gemini-3.1-flash-tts-preview")
+        self.assertEqual(job["tts_model"], "google/gemini-3.8-flash-tts")
         self.assertEqual(job["tts_style"], "Серьёзное документальное кино")
         self.assertEqual(job["voice"], "Aoede")
         self.assertEqual(job["gender"], "female")
@@ -233,6 +252,96 @@ class TtsCoordinationTests(unittest.TestCase):
         with api_module._TTS_JOBS_LOCK:
             self.assertNotIn("demo", api_module._TTS_ACTIVE_PROJECTS)
             self.assertNotIn(created["id"], api_module._TTS_CANCEL_EVENTS)
+
+    def test_activation_cannot_interleave_between_revision_resolution_and_reservation(
+        self,
+    ) -> None:
+        paths = api_module._ensure_project("demo")
+        atomic_write_json(paths["prepared"], {"scenario_revision_id": "rev_0001", "items": []})
+        real_thread = threading.Thread
+        started: list[dict] = []
+        activation: dict[str, object] = {}
+
+        class _CapturingThread:
+            def __init__(self, *args, **kwargs):
+                self.kwargs = kwargs.get("kwargs", {})
+
+            def start(self):
+                started.append(self.kwargs)
+
+        def activate_rev_0002() -> None:
+            # Mirrors /stage4/revisions/<id>/activate: transition lock first,
+            # then refuse while a project job is active, then swap prepared.
+            with api_module._project_transition_lock("demo"):
+                if api_module._project_has_active_mutation("demo"):
+                    activation["result"] = "blocked"
+                    return
+                atomic_write_json(
+                    paths["prepared"], {"scenario_revision_id": "rev_0002", "items": []}
+                )
+                activation["result"] = "activated"
+
+        real_reserve = api_module._reserve_tts_project
+
+        def reserve_with_concurrent_activation(project: str) -> bool:
+            activator = real_thread(target=activate_rev_0002)
+            activation["thread"] = activator
+            activator.start()
+            activator.join(timeout=0.5)
+            return real_reserve(project)
+
+        with (
+            patch.object(api_module, "_normalization_required", return_value=None),
+            patch.object(api_module, "_prepared_projection_required", return_value=None),
+            patch.object(
+                api_module, "_reserve_tts_project", side_effect=reserve_with_concurrent_activation
+            ),
+            patch.object(api_module.threading, "Thread", _CapturingThread),
+        ):
+            response = self.client.post("/stage1/tts-jobs/start", json=self._job_payload())
+        activation["thread"].join(timeout=5)  # type: ignore[attr-defined]
+
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(len(started), 1)
+        worker_kwargs = started[0]
+        prepared_revision = json.loads(
+            Path(worker_kwargs["prepared_path"]).read_text(encoding="utf-8")
+        )["scenario_revision_id"]
+        self.assertEqual(
+            Path(worker_kwargs["speaker_dir"]).name,
+            prepared_revision,
+            "worker would mix prepared data and speaker dir of different revisions",
+        )
+        self.assertEqual(worker_kwargs["expected_revision_id"], prepared_revision)
+        self.assertEqual(activation["result"], "blocked")
+
+    def test_worker_fails_cleanly_when_prepared_revision_changed(self) -> None:
+        paths = api_module._ensure_project("demo")
+        atomic_write_json(paths["prepared"], {"scenario_revision_id": "rev_0002", "items": []})
+        self.assertTrue(api_module._reserve_tts_project("demo"))
+        created = api_module._create_tts_job("demo")
+
+        with patch.object(api_module, "synthesize_tts") as synthesize:
+            api_module._run_tts_job(
+                job_id=created["id"],
+                project="demo",
+                prepared_path=paths["prepared"],
+                speaker_dir=paths["speaker"] / "revisions" / "rev_0001",
+                provider=None,
+                voice_name=None,
+                gender=None,
+                dry_run=True,
+                expected_revision_id="rev_0001",
+            )
+
+        synthesize.assert_not_called()
+        state = api_module._get_tts_job(created["id"])
+        self.assertIsNotNone(state)
+        self.assertEqual(state["status"], "failed")
+        self.assertIn("rev_0001", state["error"])
+        self.assertIn("rev_0002", state["error"])
+        with api_module._TTS_JOBS_LOCK:
+            self.assertNotIn("demo", api_module._TTS_ACTIVE_PROJECTS)
 
 
 def _write_wav(path: Path, marker: int) -> bytes:
@@ -333,6 +442,7 @@ class TtsManifestSyncTests(unittest.TestCase):
             usage_callback=None,
             tts_model=None,
             tts_style="",
+            budget=None,
         ):
             # Resynthesize zk1 exactly like stage1.gemini_tts does: write the
             # content-addressed asset, materialize the mutable alias and its
@@ -380,6 +490,75 @@ class TtsManifestSyncTests(unittest.TestCase):
         result = inspect_revision_state(self.paths)
         self.assertEqual(result["status"], "ok")
         self.assertFalse(result["blocking"])
+
+    def test_completed_job_keeps_degraded_flag_in_manifest_and_status(self) -> None:
+        degraded_audio = b"\x00" * 8
+
+        def fake_synthesize_tts(*, speaker_dir, progress_callback, **_kwargs):
+            asset = speaker_dir / "assets" / "voice-stable" / "plain-fingerprint.wav"
+            asset.parent.mkdir(parents=True, exist_ok=True)
+            asset.write_bytes(degraded_audio)
+            (speaker_dir / "zk1.wav").write_bytes(degraded_audio)
+            atomic_write_json(speaker_dir / "zk1.wav.meta", {"fingerprint": "plain-fingerprint"})
+            progress_callback(
+                {
+                    "event": "item_generated",
+                    "id": "zk1",
+                    "total": 1,
+                    "completed": 1,
+                    "generated": 1,
+                    "skipped": 0,
+                    "style_degraded": True,
+                }
+            )
+            manifest = json.loads(self.paths["active_voiceover_manifest"].read_text("utf-8"))
+            entry = next(item for item in manifest["items"] if item["id"] == "zk1")
+            self.assertTrue(entry["degraded"])
+            self.assertEqual(entry["style"], "")
+            return {
+                "provider": "openrouter",
+                "model": "m",
+                "style": "кино",
+                "voice": "v",
+                "gender": "female",
+                "dry_run": False,
+                "items_total": 1,
+                "files_count": 1,
+                "skipped_count": 0,
+                "scenario_revision_id": "rev_0001",
+                "voiceover_assets": [
+                    {
+                        "id": "zk1",
+                        "block_uid": "voice-stable",
+                        "fingerprint": "plain-fingerprint",
+                        "asset": str(asset),
+                        "style": "",
+                        "degraded": True,
+                    }
+                ],
+                "style_degraded_ids": ["zk1"],
+            }
+
+        self.assertTrue(api_module._reserve_tts_project("demo"))
+        job = api_module._create_tts_job("demo")
+        with patch.object(api_module, "synthesize_tts", side_effect=fake_synthesize_tts):
+            api_module._run_tts_job(
+                job_id=job["id"],
+                project="demo",
+                prepared_path=self.paths["prepared"],
+                speaker_dir=revision_speaker_alias_dir(self.paths, "rev_0001"),
+                provider=None,
+                voice_name=None,
+                gender=None,
+                dry_run=False,
+            )
+
+        state = api_module._get_tts_job(job["id"])
+        self.assertEqual(state["status"], "completed")
+        self.assertEqual(state["style_degraded_ids"], ["zk1"])
+        manifest = json.loads(self.paths["active_voiceover_manifest"].read_text("utf-8"))
+        entry = next(item for item in manifest["items"] if item["id"] == "zk1")
+        self.assertTrue(entry["degraded"])
 
 
 if __name__ == "__main__":

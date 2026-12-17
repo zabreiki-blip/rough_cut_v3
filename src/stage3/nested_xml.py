@@ -8,6 +8,7 @@ be done once without rebuilding the rough cut.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import logging
 import math
@@ -18,11 +19,11 @@ from urllib.request import pathname2url
 import wave
 from xml.etree import ElementTree as ET
 
+from stage2.assembly_plan import build_assembly_plan
 from stage2.models import FullTimeline, TimelineSegment
+from stage_common import is_exportable_match
 
 logger = logging.getLogger(__name__)
-
-_MATCHED_STATUSES = {"", "auto_matched", "confirmed"}
 
 
 @dataclass(frozen=True)
@@ -127,6 +128,11 @@ def _frames(seconds: float, fps: int) -> int:
     return math.ceil(seconds * fps)
 
 
+def _source_frames(seconds: float, fps: int) -> int:
+    """Frames of an absolute source position; float noise (10.04 * 25) must not add a frame."""
+    return math.ceil(round(seconds * fps, 6))
+
+
 def _path_url(path: str) -> str:
     return "file://" + pathname2url(str(Path(path).expanduser().resolve()))
 
@@ -141,7 +147,12 @@ def _display_token(value: str) -> str:
     return token or "SOURCE"
 
 
-def _wav_params(path: str) -> tuple[int, int, int]:
+def _wav_params(
+    path: str, path_resolver: Callable[[str], str] | None = None
+) -> tuple[int, int, int]:
+    if path_resolver is not None:
+        # The XML keeps the host path; the file itself is read at its container location.
+        path = path_resolver(path)
     if not Path(path).is_file():
         # In Docker the XMEML path intentionally points at the macOS host and
         # cannot be opened from the container. Stage 1 TTS defaults are stable.
@@ -203,7 +214,29 @@ def _media_kind(value: Mapping[str, object]) -> str:
     return "audio" if Path(path).suffix.lower() in {".mp3", ".wav"} else "video"
 
 
-def _validate(timeline: FullTimeline, sources: Mapping[str, MediaSource]) -> None:
+def _plan_items(
+    timeline: FullTimeline, plan: Mapping[str, Any] | None
+) -> dict[int, Mapping[str, Any]]:
+    """Plan item for every timeline segment, keyed by the segment's position (plan ``order``)."""
+    if plan is None:
+        plan = build_assembly_plan(timeline)
+    raw_items = plan.get("items")
+    by_order: dict[int, Mapping[str, Any]] = {}
+    for item in raw_items if isinstance(raw_items, list) else []:
+        if isinstance(item, Mapping) and isinstance(item.get("order"), int):
+            by_order[item["order"]] = item
+    for index, segment in enumerate(timeline.segments):
+        item = by_order.get(index)
+        if item is None or str(item.get("segment_id") or "") != str(segment.id or ""):
+            raise ValueError(f"assembly plan has no item for segment {segment.id}")
+    return by_order
+
+
+def _validate(
+    timeline: FullTimeline,
+    sources: Mapping[str, MediaSource],
+    items: Mapping[int, Mapping[str, Any]],
+) -> None:
     if timeline.fps <= 0:
         raise ValueError("timeline fps must be positive")
     seen_segment_ids: set[str] = set()
@@ -227,7 +260,7 @@ def _validate(timeline: FullTimeline, sources: Mapping[str, MediaSource]) -> Non
             raise ValueError(f"audio source {source_id} has no placeholder card")
 
     previous_end = 0.0
-    for segment in timeline.segments:
+    for index, segment in enumerate(timeline.segments):
         if segment.id in seen_segment_ids:
             raise ValueError(f"duplicate timeline segment id: {segment.id}")
         seen_segment_ids.add(segment.id)
@@ -244,16 +277,16 @@ def _validate(timeline: FullTimeline, sources: Mapping[str, MediaSource]) -> Non
         if segment.type != "tech":
             previous_end = segment.end_sec
 
-        has_range = segment.source_out_sec > segment.source_in_sec
-        matched = (
-            segment.type in {"snh", "host"}
-            and segment.match_status in _MATCHED_STATUSES
-            and bool(segment.source_id)
-            and has_range
+        matched = is_exportable_match(
+            segment.type,
+            segment.match_status,
+            segment.source_id,
+            segment.source_in_sec,
+            segment.source_out_sec,
         )
         if segment.match_status in {"auto_matched", "confirmed"} and not matched:
             raise ValueError(f"matched segment {segment.id} has no valid source range")
-        if not matched:
+        if not matched or items[index].get("status") != "ready":
             continue
         matched_source = sources.get(segment.source_id)
         if matched_source is None:
@@ -262,7 +295,9 @@ def _validate(timeline: FullTimeline, sources: Mapping[str, MediaSource]) -> Non
         if segment.source_out_sec > matched_source.duration + tolerance:
             raise ValueError(f"segment {segment.id} source range exceeds media duration")
         range_duration = segment.source_out_sec - segment.source_in_sec
-        if abs(range_duration - segment.duration_sec) > tolerance:
+        if (
+            not segment.translation_audio and abs(range_duration - segment.duration_sec) > tolerance
+        ) or (segment.translation_audio and segment.duration_sec + tolerance < range_duration):
             raise ValueError(f"segment {segment.id} duration does not match its source range")
 
 
@@ -409,6 +444,60 @@ def _revision_label(parent: ET.Element, segment: TimelineSegment) -> None:
         _sub(labels, "label2", "Rose")
 
 
+def _volume_filter(clip: ET.Element, keys: list[tuple[float, float]], fps: int) -> None:
+    effect = _sub(_sub(clip, "filter"), "effect")
+    for tag, value in (
+        ("name", "Audio Levels"),
+        ("effectid", "audiolevels"),
+        ("effectcategory", "audio"),
+        ("effecttype", "audio"),
+        ("mediatype", "audio"),
+    ):
+        _sub(effect, tag, value)
+    parameter = _sub(effect, "parameter")
+    _sub(parameter, "parameterid", "level")
+    _sub(parameter, "name", "Level")
+    if len(keys) == 1:
+        _sub(parameter, "value", keys[0][1])
+    else:
+        for when, gain in keys:
+            keyframe = _sub(parameter, "keyframe")
+            _sub(keyframe, "when", max(0, _frames(when, fps)))
+            _sub(keyframe, "value", gain)
+
+
+def _translation_clip(track: ET.Element, segment: TimelineSegment, fps: int, path_resolver) -> None:
+    audio = segment.translation_audio
+    if audio is None:
+        raise ValueError(f"segment {segment.id} has no translation audio")
+    start = _frames(segment.start_sec + audio["timeline_offset_sec"], fps)
+    source_in = _source_frames(audio["source_in_sec"], fps)
+    source_out = _source_frames(audio["source_out_sec"], fps)
+    clip = ET.SubElement(track, "clipitem", {"id": f"clip-translation-{segment.id}"})
+    _sub(clip, "name", f"{segment.id} translation")
+    _sub(clip, "duration", _source_frames(audio["source_duration_sec"], fps))
+    _rate(clip, fps)
+    _sub(clip, "start", start)
+    _sub(clip, "end", start + source_out - source_in)
+    _sub(clip, "in", source_in)
+    _sub(clip, "out", source_out)
+    file_el = ET.SubElement(clip, "file", {"id": f"file-translation-{segment.id}"})
+    _sub(file_el, "name", Path(audio["path"]).name)
+    _sub(file_el, "pathurl", _path_url(audio["path"]))
+    _rate(file_el, fps)
+    _sub(file_el, "duration", _source_frames(audio["source_duration_sec"], fps))
+    rate, depth, channels = _wav_params(audio["path"], path_resolver)
+    audio_el = _sub(_sub(file_el, "media"), "audio")
+    characteristics = _sub(audio_el, "samplecharacteristics")
+    _sub(characteristics, "depth", depth)
+    _sub(characteristics, "samplerate", rate)
+    _sub(audio_el, "channelcount", channels)
+    _volume_filter(clip, [(0, 10 ** (audio["gain_db"] / 20))], fps)
+    source_track = _sub(clip, "sourcetrack")
+    _sub(source_track, "mediatype", "audio")
+    _sub(source_track, "trackindex", 1)
+
+
 def _nested_clip(
     track: ET.Element,
     segment: TimelineSegment,
@@ -422,7 +511,12 @@ def _nested_clip(
 ) -> None:
     source_fps = int(source.fps)
     start = _frames(segment.start_sec, timeline_fps)
-    end = max(_frames(segment.end_sec, timeline_fps), start + 1)
+    clip_end = (
+        segment.start_sec + segment.source_out_sec - segment.source_in_sec
+        if segment.translation_audio
+        else segment.end_sec
+    )
+    end = max(_frames(clip_end, timeline_fps), start + 1)
     source_in = _frames(segment.source_in_sec, source_fps)
     source_out = _frames(segment.source_out_sec, source_fps)
     clip = ET.SubElement(track, "clipitem", {"id": clip_id})
@@ -435,6 +529,21 @@ def _nested_clip(
     _sub(clip, "out", source_out)
     _marker(clip, segment, segment.id)
     _revision_label(clip, segment)
+    if media_type == "audio" and segment.translation_audio:
+        audio = segment.translation_audio
+        onset = segment.source_in_sec + audio["timeline_offset_sec"]
+        finish = min(
+            segment.source_out_sec, onset + audio["source_out_sec"] - audio["source_in_sec"]
+        )
+        if onset < finish:
+            fade = min(audio["fade_sec"], (finish - onset) / 2)
+            duck = 10 ** (audio["duck_db"] / 20)
+            keys = [(onset - fade, 1.0), (onset, duck)]
+            if onset + audio["source_out_sec"] - audio["source_in_sec"] >= segment.source_out_sec:
+                keys.append((finish, duck))
+            else:
+                keys.extend([(finish - fade, duck), (finish, 1.0)])
+            _volume_filter(clip, keys, timeline_fps)
     ET.SubElement(clip, "sequence", {"id": sequence_id})
     source_track = _sub(clip, "sourcetrack")
     _sub(source_track, "mediatype", media_type)
@@ -482,32 +591,60 @@ def _voiceover_clip(
     *,
     clip_id: str,
     fps: int,
+    recorded_files: dict[str, str] | None = None,
+    path_resolver: Callable[[str], str] | None = None,
 ) -> None:
     start = _frames(segment.start_sec, fps)
     end = max(_frames(segment.end_sec, fps), start + 1)
     duration = end - start
+    recorded = segment.voiceover_kind == "recorded"
+    in_frame, out_frame, file_duration = 0, duration, duration
+    if recorded:
+        if not segment.source_out_sec > segment.source_in_sec >= 0:
+            raise ValueError(
+                f"segment {segment.id} has no valid recorded voiceover range for XML export"
+            )
+        # in/out come from absolute source seconds, start/end from the timeline: rounding
+        # of one never feeds into the other, so a long recording does not drift.
+        in_frame = _source_frames(segment.source_in_sec, fps)
+        out_frame = max(_source_frames(segment.source_out_sec, fps), in_frame + 1)
+        file_duration = _source_frames(
+            max(segment.audio_source_duration_sec, segment.source_out_sec), fps
+        )
     clip = ET.SubElement(track, "clipitem", {"id": clip_id})
     _sub(clip, "name", segment.id)
-    _sub(clip, "duration", duration)
+    _sub(clip, "duration", file_duration if recorded else duration)
     _rate(clip, fps)
     _sub(clip, "start", start)
     _sub(clip, "end", end)
-    _sub(clip, "in", 0)
-    _sub(clip, "out", duration)
+    _sub(clip, "in", in_frame)
+    _sub(clip, "out", out_frame)
     _marker(clip, segment, segment.id)
     _revision_label(clip, segment)
-    file_element = ET.SubElement(clip, "file", {"id": f"file-{clip_id}"})
-    _sub(file_element, "name", Path(segment.wav_path).name)
-    _sub(file_element, "pathurl", _path_url(segment.wav_path))
-    _rate(file_element, fps)
-    _sub(file_element, "duration", duration)
-    sample_rate, depth, channels = _wav_params(segment.wav_path)
-    media = _sub(file_element, "media")
-    audio = _sub(media, "audio")
-    characteristics = _sub(audio, "samplecharacteristics")
-    _sub(characteristics, "depth", depth)
-    _sub(characteristics, "samplerate", sample_rate)
-    _sub(audio, "channelcount", channels)
+    file_id = f"file-{clip_id}"
+    if recorded and recorded_files is not None:
+        # One full <file> per shared recording path; later clips only reference its id.
+        path_key = str(Path(segment.wav_path).expanduser().resolve())
+        known_id = recorded_files.get(path_key)
+        if known_id is not None:
+            ET.SubElement(clip, "file", {"id": known_id})
+            file_id = ""
+        else:
+            file_id = f"file-voiceover-{len(recorded_files) + 1}"
+            recorded_files[path_key] = file_id
+    if file_id:
+        file_element = ET.SubElement(clip, "file", {"id": file_id})
+        _sub(file_element, "name", Path(segment.wav_path).name)
+        _sub(file_element, "pathurl", _path_url(segment.wav_path))
+        _rate(file_element, fps)
+        _sub(file_element, "duration", file_duration)
+        sample_rate, depth, channels = _wav_params(segment.wav_path, path_resolver)
+        media = _sub(file_element, "media")
+        audio = _sub(media, "audio")
+        characteristics = _sub(audio, "samplecharacteristics")
+        _sub(characteristics, "depth", depth)
+        _sub(characteristics, "samplerate", sample_rate)
+        _sub(audio, "channelcount", channels)
     source_track = _sub(clip, "sourcetrack")
     _sub(source_track, "mediatype", "audio")
     _sub(source_track, "trackindex", 1)
@@ -516,12 +653,23 @@ def _voiceover_clip(
 def build_nested_xml(
     timeline: FullTimeline | Mapping[str, Any],
     catalog: Mapping[str, object] | Sequence[object],
+    *,
+    plan: Mapping[str, Any] | None = None,
+    path_resolver: Callable[[str], str] | None = None,
 ) -> str:
-    """Return an XMEML v5 project containing viewing and final sequences."""
+    """Return an XMEML v5 project containing viewing and final sequences.
+
+    ``plan`` is the assembly plan (``stage2.assembly_plan.build_assembly_plan``) that decides
+    whether each segment becomes a nested clip, a placeholder or nothing.  Without it the plan
+    is built from the timeline alone, i.e. without a media mapping.  ``path_resolver`` maps a
+    path written into the XML (host path) to the path readable by this process; it only affects
+    WAV parameter probing, never the emitted ``pathurl``.
+    """
 
     full_timeline = _coerce_timeline(timeline)
     sources = _coerce_sources(catalog)
-    _validate(full_timeline, sources)
+    items = _plan_items(full_timeline, plan)
+    _validate(full_timeline, sources, items)
 
     # Every rendered viewing belongs in RC_VIEWINGS, including files without a
     # selected quote yet. Entries pointing at the same physical file share one
@@ -603,18 +751,23 @@ def build_nested_xml(
     _audio_format(audio)
     source_audio_track = _sub(audio, "track")
     voiceover_track = _sub(audio, "track")
+    translation_track = (
+        _sub(audio, "track") if any(s.translation_audio for s in full_timeline.segments) else None
+    )
 
     clip_number = 0
-    for segment in full_timeline.segments:
-        if segment.type == "tech" or segment.duration_sec <= 0:
+    recorded_files: dict[str, str] = {}
+    for index, segment in enumerate(full_timeline.segments):
+        status = items[index].get("status")
+        if status == "skipped" or segment.type == "tech" or segment.duration_sec <= 0:
             continue
         entry = sequence_by_source.get(segment.source_id)
-        is_nested = entry is not None and (
-            segment.type in {"snh", "host"}
-            and segment.match_status in _MATCHED_STATUSES
-            and segment.source_out_sec > segment.source_in_sec
-        )
-        if is_nested and entry is not None:
+        if status == "ready" and segment.type in {"snh", "host", "life"}:
+            if entry is None:
+                raise ValueError(
+                    f"segment {segment.id} is ready but source {segment.source_id!r} "
+                    "is not in the media catalog"
+                )
             source, sequence_id, _, sequence_name = entry
             clip_number += 1
             _nested_clip(
@@ -637,7 +790,13 @@ def build_nested_xml(
                 media_type="audio",
                 timeline_fps=full_timeline.fps,
             )
-        elif segment.type in {"snh", "host", "life"} and segment.placeholder_path:
+            if segment.translation_audio and translation_track is not None:
+                _translation_clip(translation_track, segment, full_timeline.fps, path_resolver)
+        elif status == "placeholder" and segment.type in {"snh", "host", "life"}:
+            if not segment.placeholder_path:
+                raise ValueError(
+                    f"segment {segment.id} is a placeholder but has no placeholder_path"
+                )
             clip_number += 1
             _placeholder_clip(
                 video_track,
@@ -645,13 +804,17 @@ def build_nested_xml(
                 clip_id=f"clip-final-{clip_number}-placeholder",
                 timeline=full_timeline,
             )
-        elif segment.type == "zk" and segment.wav_path:
+            if segment.translation_audio and translation_track is not None:
+                _translation_clip(translation_track, segment, full_timeline.fps, path_resolver)
+        elif status == "ready" and segment.type == "zk" and segment.wav_path:
             clip_number += 1
             _voiceover_clip(
                 voiceover_track,
                 segment,
                 clip_id=f"clip-final-{clip_number}-zk",
                 fps=full_timeline.fps,
+                recorded_files=recorded_files,
+                path_resolver=path_resolver,
             )
 
     ET.indent(root, space="  ")

@@ -7,6 +7,22 @@ export const initialStatus = window.__STAGE1_STATUS__ || {};
 
 const el = (id) => document.getElementById(id);
 
+// A running server can retain an older compiled template. Mount the status
+// there too, so updated UI assets work without interrupting background jobs.
+if (!el("rv_global_status")) {
+  const tabs = document.querySelector(".workspace-tabs");
+  if (tabs) {
+    const status = document.createElement("section");
+    status.id = "rv_global_status";
+    status.className = "rv-global-status";
+    status.hidden = true;
+    status.setAttribute("aria-label", "Состояние записи диктора");
+    status.innerHTML = '<p id="rv_global_status_text" role="status" aria-live="polite" aria-atomic="true"></p>'
+      + '<button id="btn_rv_global_open" class="btn btn-sm" type="button">Открыть запись</button>';
+    tabs.before(status);
+  }
+}
+
 export const ids = {
   readiness_panel: el("readiness_panel"),
   readiness_summary_badge: el("readiness_summary_badge"),
@@ -54,6 +70,7 @@ export const ids = {
   live_job_elapsed: el("live_job_elapsed"),
   live_job_eta: el("live_job_eta"),
   live_error: el("live_error"),
+  live_style_warning: el("live_style_warning"),
   speaker_items: el("speaker_items"),
   speaker_hint: el("speaker_hint"),
   log_box: el("log_box"),
@@ -86,16 +103,27 @@ export const ids = {
   sync_count_confirmed: el("sync_count_confirmed"),
   sync_count_review: el("sync_count_review"),
   sync_count_unmatched: el("sync_count_unmatched"),
+  sync_count_no_source: el("sync_count_no_source"),
+  sync_stat_asr_failed: el("sync_stat_asr_failed"),
+  sync_count_asr_failed: el("sync_count_asr_failed"),
+  sync_stat_no_speaker: el("sync_stat_no_speaker"),
+  sync_count_no_speaker: el("sync_count_no_speaker"),
+  sync_stat_no_file: el("sync_stat_no_file"),
+  sync_count_no_file: el("sync_count_no_file"),
   sync_review_count: el("sync_review_count"),
   sync_review_list: el("sync_review_list"),
   sync_timecode_mode: el("sync_timecode_mode"),
   sync_whisper_model: el("sync_whisper_model"),
   sync_asr_engine: el("sync_asr_engine"),
+  sync_audio_verify: el("sync_audio_verify"),
   sync_job_metrics: el("sync_job_metrics"),
   sync_metric_backend: el("sync_metric_backend"),
   sync_metric_wall_time: el("sync_metric_wall_time"),
   sync_metric_cost: el("sync_metric_cost"),
   sync_metric_precision: el("sync_metric_precision"),
+  normalization_scenario_select: el("normalization_scenario_select"),
+  normalization_scenario_summary: el("normalization_scenario_summary"),
+  btn_refresh_scenarios: el("btn_refresh_scenarios"),
   normalization_input_path: el("normalization_input_path"),
   normalization_hint: el("normalization_hint"),
   normalization_use_llm: el("normalization_use_llm"),
@@ -103,6 +131,11 @@ export const ids = {
   normalization_warnings: el("normalization_warnings"),
   normalization_empty: el("normalization_empty"),
   normalization_blocks: el("normalization_blocks"),
+  normalization_confirm_summary: el("normalization_confirm_summary"),
+  normalization_group_bar: el("normalization_group_bar"),
+  norm_selected_count: el("norm_selected_count"),
+  btn_norm_group_review: el("btn_norm_group_review"),
+  btn_norm_group_clear: el("btn_norm_group_clear"),
   btn_norm_issue_prev: el("btn_norm_issue_prev"),
   btn_norm_issue_next: el("btn_norm_issue_next"),
   btn_norm_issue_filter: el("btn_norm_issue_filter"),
@@ -111,6 +144,11 @@ export const ids = {
   btn_reset_normalization: el("btn_reset_normalization"),
   btn_save_normalization: el("btn_save_normalization"),
   btn_confirm_normalization: el("btn_confirm_normalization"),
+  btn_normalization_history: el("btn_normalization_history"),
+  btn_normalization_history_close: el("btn_normalization_history_close"),
+  normalization_history_panel: el("normalization_history_panel"),
+  normalization_history_list: el("normalization_history_list"),
+  normalization_history_diff: el("normalization_history_diff"),
   btn_add_normalization_block: el("btn_add_normalization_block"),
   norm_count_total: el("norm_count_total"),
   norm_count_voiceover: el("norm_count_voiceover"),
@@ -133,15 +171,42 @@ export const ids = {
   confirm_dialog_message: el("confirm_dialog_message"),
   btn_confirm_dialog_cancel: el("btn_confirm_dialog_cancel"),
   btn_confirm_dialog_accept: el("btn_confirm_dialog_accept"),
+  voice_mode_tts: el("voice_mode_tts"),
+  voice_mode_recorded: el("voice_mode_recorded"),
+  tts_mode_panel: el("tts_mode_panel"),
+  recorded_panel: el("recorded_panel"),
+  rv_file: el("rv_file"),
+  btn_rv_upload: el("btn_rv_upload"),
+  btn_rv_scan: el("btn_rv_scan"),
+  btn_rv_align: el("btn_rv_align"),
+  btn_rv_cancel: el("btn_rv_cancel"),
+  btn_rv_apply: el("btn_rv_apply"),
+  btn_rv_confirm_all: el("btn_rv_confirm_all"),
+  rv_recordings: el("rv_recordings"),
+  rv_job_status: el("rv_job_status"),
+  rv_global_status: el("rv_global_status"),
+  rv_global_status_text: el("rv_global_status_text"),
+  btn_rv_global_open: el("btn_rv_global_open"),
+  rv_notice: el("rv_notice"),
+  rv_message: el("rv_message"),
+  rv_blocks: el("rv_blocks"),
+  rv_apply_hint: el("rv_apply_hint"),
+  rv_loudness_warning: el("rv_loudness_warning"),
+  rv_player: el("rv_player"),
   voiceover_lock: el("voiceover_lock"),
   assembly_lock: el("assembly_lock"),
   assembly_gate_message: el("assembly_gate_message"),
   stage3_media_directory: el("stage3_media_directory"),
   btn_stage3_media_scan: el("btn_stage3_media_scan"),
   stage3_media_status: el("stage3_media_status"),
+  stage3_processing: el("stage3_processing"),
+  stage3_build: el("stage3_build"),
+  stage3_assembly: el("stage3_assembly"),
   stage3_media_count: el("stage3_media_count"),
   stage3_media_message: el("stage3_media_message"),
   stage3_media_list: el("stage3_media_list"),
+  stage3_prepare_mode: el("stage3_prepare_mode"),
+  stage3_blockers: el("stage3_blockers"),
   stage3_source_mapping: el("stage3_source_mapping"),
   stage3_job_progress: el("stage3_job_progress"),
   stage3_job_message: el("stage3_job_message"),
@@ -195,6 +260,7 @@ export const appState = {
   stage3SourceMapping: [],
   stage3JobRunning: false,
   timelineReady: Boolean(initialStatus.timeline_ready),
+  lastBuildWarningCount: null,
 };
 
 export const live = {
@@ -205,4 +271,6 @@ export const live = {
   done: 0,
   total: 0,
   error: "",
+  // Block ids whose audio fell back to plain transcript (style not applied).
+  styleDegradedIds: [],
 };
