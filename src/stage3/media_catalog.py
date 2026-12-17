@@ -54,6 +54,8 @@ class MediaSource:
     height: int | None
     media_kind: str
     has_audio: bool
+    audio_channels: int = 0
+    audio_sample_rate: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -120,7 +122,7 @@ def probe_media(
                 "-v",
                 "error",
                 "-show_entries",
-                "format=duration:stream=codec_type,avg_frame_rate,r_frame_rate,width,height",
+                "format=duration:stream=codec_type,avg_frame_rate,r_frame_rate,width,height,channels,sample_rate",
                 "-of",
                 "json",
                 str(path),
@@ -151,8 +153,9 @@ def probe_media(
         ),
         {},
     )
-    has_audio = any(
-        isinstance(stream, dict) and stream.get("codec_type") == "audio" for stream in streams
+    audio = next(
+        (s for s in streams if isinstance(s, dict) and s.get("codec_type") == "audio"),
+        {},
     )
     format_payload = payload.get("format") if isinstance(payload, dict) else {}
     format_payload = format_payload if isinstance(format_payload, dict) else {}
@@ -167,7 +170,9 @@ def probe_media(
         "width": int(video["width"]) if video.get("width") is not None else None,
         "height": int(video["height"]) if video.get("height") is not None else None,
         "media_kind": "video" if video else "audio",
-        "has_audio": has_audio,
+        "has_audio": bool(audio),
+        "audio_channels": int(audio.get("channels") or 0),
+        "audio_sample_rate": int(audio.get("sample_rate") or 0),
     }
 
 
@@ -249,6 +254,8 @@ def _cached_probe_metadata(
             "height": int(metadata["height"]) if metadata["height"] is not None else None,
             "media_kind": str(metadata["media_kind"]),
             "has_audio": metadata["has_audio"],
+            "audio_channels": int(metadata.get("audio_channels") or 0),
+            "audio_sample_rate": int(metadata.get("audio_sample_rate") or 0),
         }
     except (TypeError, ValueError):
         return None
@@ -316,7 +323,11 @@ def scan_media_directory(
             mtime_ns=stat.st_mtime_ns,
             extension=extension,
         )
-        if metadata is None:
+        if metadata is None or (
+            not cache_only
+            and metadata["has_audio"]
+            and "audio_channels" not in cached_entries[relative_path]["metadata"]
+        ):
             if cache_only:
                 uncached_files += 1
                 continue
@@ -345,6 +356,8 @@ def scan_media_directory(
                 height=int(metadata["height"]) if metadata["height"] is not None else None,
                 media_kind=str(metadata["media_kind"]),
                 has_audio=bool(metadata["has_audio"]),
+                audio_channels=int(metadata.get("audio_channels") or 0),
+                audio_sample_rate=int(metadata.get("audio_sample_rate") or 0),
             )
         )
     scan_relative = resolved.relative_to(root).as_posix()

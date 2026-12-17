@@ -15,6 +15,7 @@ from stage1.scenario_structure import (
 
 from stage_common import is_exportable_match
 
+from .frame_utils import frames, source_range
 from .models import FullTimeline, TimelineSegment
 
 logger = logging.getLogger(__name__)
@@ -657,7 +658,6 @@ def parse_normalized_timeline(
     (``speaker_dir/zkN.wav``) exactly as before.
     """
     from translated_sync.audio import resolve_translation_audio
-    import math
 
     from voiceover.readiness import (
         active_published_map,
@@ -1028,13 +1028,10 @@ def parse_normalized_timeline(
             required = offset + audio["source_out_sec"] - audio["source_in_sec"]
             # Source in/out and the timeline start are rounded independently in XML.
             # Reserve any extra frame that independent rounding needs.
-            clip_end = (
-                math.ceil((cursor + offset) * fps)
-                + math.ceil(round(audio["source_out_sec"] * fps, 6))
-                - math.ceil(round(audio["source_in_sec"] * fps, 6))
-            )
+            audio_in, audio_out = source_range(audio["source_in_sec"], audio["source_out_sec"], fps)
+            clip_end = frames(cursor + offset, fps) + audio_out - audio_in
             required = max(required, clip_end / fps - cursor)
-            segment.duration_sec = max(segment.duration_sec, math.ceil(required * fps - 1e-9) / fps)
+            segment.duration_sec = max(segment.duration_sec, frames(required, fps) / fps)
         segment.start_sec = cursor
         if segment.type != "tech":
             cursor += segment.duration_sec

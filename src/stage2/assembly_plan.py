@@ -370,6 +370,13 @@ def _ready_item_problems(
         problems.append(
             ("edit_beyond_source", f"edit out {edit_out} exceeds source duration {duration}")
         )
+    audio_path = _catalog_value(entry, "audio_path")
+    if audio_path:
+        audio_duration = _num(_catalog_value(entry, "audio_duration_sec"))
+        if not path_exists(str(audio_path)):
+            problems.append(("audio_missing", f"Отсутствует отдельный звук {audio_path}"))
+        elif audio_duration > 0 and edit_out > audio_duration + _RANGE_EPS:
+            problems.append(("audio_too_short", f"Звук заканчивается на {audio_duration:g} с"))
     speech: dict = {}
     speech_value = item.get("speech_range")
     if isinstance(speech_value, dict):

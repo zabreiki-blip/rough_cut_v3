@@ -222,7 +222,8 @@ def test_native_confirm_is_replaced_with_custom_confirm_dialog() -> None:
     assert 'acceptBtn.classList.toggle("danger", Boolean(danger));' in STAGE1_JS
     assert "if (acceptBtn.disabled) return;" in STAGE1_JS
     assert "acceptBtn.disabled = true;" in STAGE1_JS
-    assert STAGE1_JS.count("await confirmDialog({") == 9
+    assert STAGE1_JS.count("await confirmDialog({") == 10
+    assert 'confirmLabel: "Исключить и скачать XML"' in STAGE1_JS
 
 
 def test_asr_metrics_panel_reports_engine_cost_and_timestamp_precision() -> None:

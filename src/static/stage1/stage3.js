@@ -130,7 +130,8 @@ export function renderStage3Status(status) {
       const gaps = Number(build.summary?.placeholders?.segments || 0);
       const label = build.mode === "draft" ? `Черновик: ${gaps} пропусков`
         : build.mode === "complete" && build.is_current === true ? "Сборка без пропусков" : "Сборка";
-      const reasons = [...(build.stale_reasons || []), build.live_timeline_unavailable_reason].filter(Boolean);
+      const reasons = [...(build.stale_reasons || []), build.live_timeline_unavailable_reason]
+        .filter(Boolean).map(reason => MEDIA_CHANGES[reason] || reason);
       ids.stage3_build.textContent = `${label} · ${build.build_id} · ${build.is_current === true ? "актуальна" : "устарела"}`
         + (reasons.length ? ` (${reasons.join(", ")})` : "");
     }
@@ -214,7 +215,7 @@ function renderStage3Job(value) {
   if (ids.stage3_job_numbers) ids.stage3_job_numbers.textContent = `${Math.round(progress)}%`;
   if (ids.stage3_progress_bar) ids.stage3_progress_bar.style.width = `${progress}%`;
   if (job.error) {
-    ids.stage3_media_message.textContent = job.error_code === "assembly_incomplete"
+    ids.stage3_media_message.textContent = ["assembly_incomplete", "fps_conflict"].includes(job.error_code)
       ? (job.message || job.error) : job.error;
   }
   renderEtaCells(
@@ -235,6 +236,15 @@ function finishStage3Job() {
   updateActionAvailability();
 }
 
+const MEDIA_CHANGES = {
+  missing_wav: "нет записи озвучки",
+  changed_wav: "изменилась запись озвучки",
+  missing_media: "нет просмотровки",
+  changed_media: "изменилась просмотровка",
+  missing_audio: "нет отдельной звуковой дорожки",
+  changed_audio: "изменилась отдельная звуковая дорожка",
+};
+
 const STAGE3_PLACEHOLDER_REASON_LABELS = {
   missing_wav: "Нет WAV",
   missing_voiceover: "Нет озвучки",
@@ -254,6 +264,8 @@ const STAGE3_BLOCKER_REASON_LABELS = {
   ...STAGE3_PLACEHOLDER_REASON_LABELS,
   speech_overlap: "Речь пересекается с соседним клипом",
   source_missing: "Файл просмотровки не найден",
+  audio_missing: "Файл отдельного звука не найден",
+  audio_too_short: "Отдельный звук заканчивается раньше выбранного фрагмента",
   invalid_edit_range: "Некорректный диапазон In/Out",
   edit_beyond_source: "Диапазон выходит за длину источника",
   speech_outside_edit: "Речь вне диапазона клипа",
@@ -266,6 +278,7 @@ export function stage3PrepareMode() {
 }
 
 export function describeStage3Blocker(blocker) {
+  if (blocker?.reason === "fps_conflict") return blocker.detail;
   const reason = String(blocker && blocker.reason || "");
   const label = STAGE3_BLOCKER_REASON_LABELS[reason] || reason || "Причина не указана";
   const type = String(blocker && blocker.type || "").toUpperCase() || "—";
@@ -335,6 +348,15 @@ async function applyCompletedStage3Job(job, download) {
   ids.stage3_media_message.textContent =
     `${result.build_id ? stage3BuildLabel(result) : "Экспортированный XML (без подтверждённой сборки): "}Сопоставлено источников: ${(result.mapped_source_ids || []).length}; `
     + `${describeStage3Placeholders(result)}.`;
+  if (result.excluded_sources?.length) {
+    ids.stage3_media_message.textContent += ` Исключены из XML: ${result.excluded_sources.map(item => item.name).join(", ")}.`;
+  }
+  if (result.silent_sources?.length) {
+    const warning = `Видео без звука: ${result.silent_sources.join(", ")}.`;
+    ids.stage3_media_message.textContent += ` ${warning}`;
+    appendLog(warning, "warn");
+    toast(warning, "warn");
+  }
   appendLog(
     `Timeline XML (${result.format || "nested"}${result.build_id ? `, build ${result.build_id}` : ""}): mapped=${(result.mapped_source_ids || []).join(", ") || "—"}; `
     + `unmapped=${(result.unmapped_source_ids || []).join(", ") || "—"}`
@@ -364,6 +386,23 @@ async function pollStage3Job(statusUrl, downloadOnComplete) {
     }
     if (["failed", "interrupted"].includes(status)) {
       finishStage3Job();
+      if (job.error_code === "fps_conflict" && job.blockers?.length) {
+        renderStage3Blockers(job.blockers);
+        const details = job.blockers.map(item => item.detail).join("\n");
+        ids.stage3_media_message.textContent = details;
+        if (job.blockers.some(item => item.used)) {
+          toast("Приведите используемые просмотровки к частоте таймлайна.", "error");
+        } else if (await confirmDialog({
+          title: "Просмотровки с другой частотой кадров",
+          message: `${details}\nИсключить эти файлы из текущего XML? Файлы останутся в папке проекта.`,
+          confirmLabel: "Исключить и скачать XML",
+          cancelLabel: "Отмена",
+        })) {
+          return startStage3Job("prepare", job.blockers.map(item => item.source_id), job.mode);
+        }
+        await refreshStage3Status();
+        return;
+      }
       if (job.error_code === "assembly_incomplete") {
         renderStage3Blockers(job.blockers);
       }
@@ -396,7 +435,7 @@ async function pollStage3Job(statusUrl, downloadOnComplete) {
   }
 }
 
-async function startStage3Job(kind) {
+async function startStage3Job(kind, excludedIds = [], mode = stage3PrepareMode()) {
   if (appState.stage3JobRunning || stage3MediaScanning) return;
   stage3MediaScanAttempted = stage3MediaScanAttempted || kind === "scan";
   stage3MediaScanning = kind === "scan";
@@ -405,7 +444,8 @@ async function startStage3Job(kind) {
   updateActionAvailability();
   try {
     if (kind === "prepare") renderStage3Blockers([]);
-    const body = kind === "prepare" ? { project, mode: stage3PrepareMode() } : { project };
+    const body = kind === "prepare" ? { project, mode } : { project };
+    if (excludedIds.length) body.exclude_unused_source_ids = excludedIds;
     const started = await postJSON(`/stage3/jobs/${kind}/start`, body);
     const jobId = String(started.job_id || started.id || "");
     if (!jobId) throw new Error("Backend не вернул идентификатор Stage 3 job");
@@ -438,7 +478,7 @@ async function restoreStage3Job() {
     return true;
   }
   if (status === "completed") await applyCompletedStage3Job(job, false);
-  if (status === "failed" && job.error_code === "assembly_incomplete") {
+  if (status === "failed" && ["assembly_incomplete", "fps_conflict"].includes(job.error_code)) {
     renderStage3Blockers(job.blockers);
   }
   finishStage3Job();

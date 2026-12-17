@@ -33,7 +33,7 @@ from stage3.nested_xml import MediaSource
 from stage_common import _scenario_revision_matches
 
 BUILD_SCHEMA_VERSION = 1
-EXPORTER_VERSION = 2
+EXPORTER_VERSION = 3
 BUILDS_KEEP = 20
 BUILD_ID_RE = re.compile(r"[0-9a-f]{16}")
 LATEST_FILENAME = "latest.json"
@@ -181,7 +181,7 @@ def _xml_fields_sha256(source_id: str, entry: object, project_root: Path | None)
     """Hash of every catalog field the XML exporter reads (paths made portable)."""
 
     fields = asdict(MediaSource.from_value(source_id, entry))
-    for key in ("path", "placeholder_path"):
+    for key in ("path", "placeholder_path", "audio_path"):
         fields[key] = _portable_path(str(fields.get(key) or ""), project_root)
     return sha256_text(canonical_json(fields))
 
@@ -199,12 +199,19 @@ def source_inputs(
         entry = catalog[source_id]
         path = str(_entry_value(entry, "path", "container_path", "media_path") or "")
         size, mtime_ns = _stat(path, path_resolver) if path else (None, None)
+        audio_path = str(_entry_value(entry, "audio_path") or "")
+        audio_size, audio_mtime_ns = (
+            _stat(audio_path, path_resolver) if audio_path else (None, None)
+        )
         result.append(
             {
                 "source_id": str(source_id),
                 "path": _portable_path(path, project_root),
                 "size": size,
                 "mtime_ns": mtime_ns,
+                "audio_path": _portable_path(audio_path, project_root),
+                "audio_size": audio_size,
+                "audio_mtime_ns": audio_mtime_ns,
                 "xml_fields_sha256": _xml_fields_sha256(str(source_id), entry, project_root),
             }
         )
@@ -324,6 +331,41 @@ def build_stale_reasons(build: dict, current: dict) -> list[str]:
             if value and value != str(current[key] or ""):
                 reasons.append(key)
     return reasons
+
+
+def build_media_stale_reasons(
+    build: dict,
+    project_root: Path,
+    path_resolver: Callable[[str], str] | None = None,
+) -> list[str]:
+    """Compare media by stat and reuse the cached digest for unchanged voice recordings."""
+    inputs = build.get("inputs")
+    if not isinstance(inputs, dict):
+        return []
+    reasons: set[str] = set()
+
+    def check(item: dict, label: str, prefix: str = "") -> None:
+        path = item.get(prefix + "path")
+        expected_size = item.get(prefix + "size")
+        if not path or expected_size is None:
+            return  # Older exports may lack a snapshot for this file.
+        candidate = str(project_root / path)
+        size, mtime_ns = _stat(candidate, path_resolver)
+        expected_mtime = item.get(prefix + "mtime_ns")
+        if size is None or mtime_ns is None:
+            reasons.add(f"missing_{label}")
+        elif size != expected_size or (expected_mtime is not None and mtime_ns != expected_mtime):
+            reasons.add(f"changed_{label}")
+        elif label == "wav" and item.get("sha256"):
+            if _cached_wav_sha256(candidate, size, mtime_ns, path_resolver) != item["sha256"]:
+                reasons.add("changed_wav")
+
+    for item in inputs.get("wav") or []:
+        check(item, "wav")
+    for item in inputs.get("sources") or []:
+        check(item, "media")
+        check(item, "audio", "audio_")
+    return sorted(reasons)
 
 
 def build_is_current(build: dict, current: dict) -> bool:
