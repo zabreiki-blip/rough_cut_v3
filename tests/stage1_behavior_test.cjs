@@ -3063,6 +3063,12 @@ async function testStage3IndependentReadiness({state, stage3, core}) {
   assert.match(ids.stage3_assembly.textContent, /1/);
   assert.match(ids.stage3_assembly.textContent, /3/);
   assert.match(ids.stage3_blockers.innerHTML, /s1/);
+  stage3.renderStage3Status({...base, assembly: {...base.assembly, fps_conflicts: [
+    {path: "extra.mov", media_fps: 50, timeline_fps: 25, used: false},
+    {path: "selected.mov", media_fps: 29.97, timeline_fps: 25, used: true},
+  ]}});
+  assert.match(ids.stage3_assembly.textContent, /extra\.mov \(50 fps, таймлайн 25 fps\).*исключён из XML/);
+  assert.match(ids.stage3_assembly.textContent, /selected\.mov \(29\.97 fps, таймлайн 25 fps\).*используется в монтаже/);
   const originalFetch = globalThis.fetch;
   let resolveOld;
   try {

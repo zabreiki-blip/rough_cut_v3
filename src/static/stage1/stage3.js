@@ -116,6 +116,14 @@ function renderStage3Processing(processing) {
     + (processing.superseded || processing.stale_revision || processing.stale_timeline ? " · результат устарел" : "");
 }
 
+function stage3FpsNotice(conflicts) {
+  if (!Array.isArray(conflicts) || conflicts.length === 0) return "";
+  return conflicts.map(({path, media_fps: fps, timeline_fps: target, used}) =>
+    `${path} (${fps == null ? "частота неизвестна" : `${fps} fps`}, таймлайн ${target} fps) — `
+    + (used ? "используется в монтаже" : "не используется, будет исключён из XML")
+  ).join("; ");
+}
+
 // Readiness is independent from the last job and from the downloadable file.
 export function renderStage3Status(status) {
   latestStage3Status = status;
@@ -130,7 +138,9 @@ export function renderStage3Status(status) {
       const gaps = Number(build.summary?.placeholders?.segments || 0);
       const label = build.mode === "draft" ? `Черновик: ${gaps} пропусков`
         : build.mode === "complete" && build.is_current === true ? "Сборка без пропусков" : "Сборка";
-      const reasons = [...(build.stale_reasons || []), build.live_timeline_unavailable_reason].filter(Boolean);
+      const reasons = [...(build.stale_reasons || []), build.live_timeline_unavailable_reason]
+        .filter(Boolean)
+        .map(reason => reason === "settings_sha256" ? "изменились настройки экспорта" : reason);
       ids.stage3_build.textContent = `${label} · ${build.build_id} · ${build.is_current === true ? "актуальна" : "устарела"}`
         + (reasons.length ? ` (${reasons.join(", ")})` : "");
     }
@@ -143,6 +153,8 @@ export function renderStage3Status(status) {
       : "состояние неизвестно";
     if (assembly.catalog_incomplete) ids.stage3_assembly.textContent += ` · каталог медиа неполный: ${Number(assembly.uncached_media_files || 0)} файлов без проверки`;
     if (Number(assembly.open_tasks) > 0) ids.stage3_assembly.textContent += ` · открытых задач: ${assembly.open_tasks}`;
+    const fpsNotice = stage3FpsNotice(assembly.fps_conflicts);
+    if (fpsNotice) ids.stage3_assembly.textContent += ` · Частота кадров: ${fpsNotice}`;
   }
   const help = document.getElementById("premiere_import_help");
   if (help) {
@@ -335,6 +347,11 @@ async function applyCompletedStage3Job(job, download) {
   ids.stage3_media_message.textContent =
     `${result.build_id ? stage3BuildLabel(result) : "Экспортированный XML (без подтверждённой сборки): "}Сопоставлено источников: ${(result.mapped_source_ids || []).length}; `
     + `${describeStage3Placeholders(result)}.`;
+  const fpsNotice = stage3FpsNotice(result.fps_conflicts);
+  if (fpsNotice) {
+    ids.stage3_media_message.textContent += ` Частота кадров: ${fpsNotice}.`;
+    appendLog(`Экспорт XML · частота кадров: ${fpsNotice}`, "warn");
+  }
   appendLog(
     `Timeline XML (${result.format || "nested"}${result.build_id ? `, build ${result.build_id}` : ""}): mapped=${(result.mapped_source_ids || []).join(", ") || "—"}; `
     + `unmapped=${(result.unmapped_source_ids || []).join(", ") || "—"}`

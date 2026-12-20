@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 import logging
 from pathlib import Path
 import re
@@ -9,6 +8,7 @@ import wave
 from xml.etree import ElementTree as ET
 
 from .models import FullTimeline, TimelineSegment
+from .xml_frames import finalize_sequence, frames as _frames, source_range
 
 logger = logging.getLogger(__name__)
 
@@ -40,25 +40,6 @@ def _rate_el(parent: ET.Element, fps: int) -> None:
     _sub(rate, "ntsc", "FALSE")
 
 
-def _frames(seconds: float, fps: int) -> int:
-    return math.ceil(seconds * fps)
-
-
-def _source_frames(seconds: float, fps: int) -> int:
-    """Frames of an absolute source position; float noise (10.04 * 25) must not add a frame."""
-    return math.ceil(round(seconds * fps, 6))
-
-
-def _recorded_range(seg: TimelineSegment, fps: int) -> tuple[int, int, int]:
-    """(in, out, full media duration) in frames of a recorded ZK range of the shared recording."""
-    if not seg.source_out_sec > seg.source_in_sec >= 0:
-        raise ValueError(f"{seg.id} has no valid recorded voiceover range for XML export")
-    in_f = _source_frames(seg.source_in_sec, fps)
-    out_f = max(_source_frames(seg.source_out_sec, fps), in_f + 1)
-    full_f = _source_frames(max(seg.audio_source_duration_sec, seg.source_out_sec), fps)
-    return in_f, out_f, full_f
-
-
 def _placeholder_identity(seg: TimelineSegment) -> str:
     return f"RC_BLOCK {seg.block_uid} | {seg.speaker} [{seg.timecode}]"
 
@@ -66,7 +47,7 @@ def _placeholder_identity(seg: TimelineSegment) -> str:
 def _validate_placeholder_identities(timeline: FullTimeline) -> None:
     seen: set[str] = set()
     for seg in timeline.segments:
-        if seg.type not in {"snh", "host"} or not seg.placeholder_path:
+        if seg.type not in {"snh", "host", "life"} or not seg.placeholder_path:
             continue
         if not seg.block_uid or not re.fullmatch(r"[A-Za-z0-9._:-]+", seg.block_uid):
             raise ValueError(f"{seg.id} has no valid canonical block_uid for XML export")
@@ -188,6 +169,23 @@ def build_xml(timeline: FullTimeline) -> str:
         dur_f = end_f - start_f
 
         if seg.type == "zk" and seg.wav_path:
+            recorded = seg.voiceover_kind == "recorded"
+            in_f, out_f, full_f = 0, dur_f, dur_f
+            if recorded:
+                try:
+                    in_f, requested_out, full_f = source_range(
+                        seg.source_in_sec,
+                        seg.source_out_sec,
+                        seg.audio_source_duration_sec or seg.source_out_sec,
+                        fps,
+                    )
+                except ValueError as exc:
+                    raise ValueError(
+                        f"{seg.id} has no valid recorded voiceover range for XML export"
+                    ) from exc
+                dur_f = min(dur_f, requested_out - in_f)
+                out_f = in_f + dur_f
+                end_f = start_f + dur_f
             ci = ET.SubElement(atrack, "clipitem")
             ci.set("id", f"clipitem-{clip_idx}")
             _sub(ci, "name", seg.id)
@@ -195,14 +193,8 @@ def build_xml(timeline: FullTimeline) -> str:
             _rate_el(ci, fps)
             _sub(ci, "start", str(start_f))
             _sub(ci, "end", str(end_f))
-            recorded = seg.voiceover_kind == "recorded"
-            if recorded:
-                in_f, out_f, full_f = _recorded_range(seg, fps)
-                _sub(ci, "in", str(in_f))
-                _sub(ci, "out", str(out_f))
-            else:
-                _sub(ci, "in", "0")
-                _sub(ci, "out", str(dur_f))
+            _sub(ci, "in", str(in_f))
+            _sub(ci, "out", str(out_f))
             # Marker with text
             marker = _sub(ci, "marker")
             _sub(marker, "name", seg.id)
@@ -230,7 +222,7 @@ def build_xml(timeline: FullTimeline) -> str:
             _sub(st, "trackindex", "1")
             clip_idx += 1
 
-        elif seg.type in {"snh", "host"} and seg.placeholder_path:
+        elif seg.type in {"snh", "host", "life"} and seg.placeholder_path:
             ci = ET.SubElement(vtrack, "clipitem")
             ci.set("id", f"clipitem-{clip_idx}")
             label = _placeholder_identity(seg)
@@ -250,6 +242,7 @@ def build_xml(timeline: FullTimeline) -> str:
             _video_file_el(ci, seg, fps, timeline.width, timeline.height)
             clip_idx += 1
 
+    finalize_sequence(seq, total_frames)
     ET.indent(root, space="  ")
     header = '<?xml version="1.0" encoding="UTF-8"?>\n'
     header += '<!DOCTYPE xmeml PUBLIC "//Apple//DTD XMEML 1.0//EN" '

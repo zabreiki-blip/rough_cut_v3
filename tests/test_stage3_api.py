@@ -1722,3 +1722,97 @@ def test_new_job_has_empty_build_identity_and_keeps_existing_fields(client) -> N
     assert job["superseded"] is False
     for field in ("id", "project", "kind", "progress", "message", "result", "error", "created_at"):
         assert field in job
+
+
+def test_prepare_skips_unused_mismatched_fps_and_reports_it(client) -> None:
+    http, _paths = _nested_prepare_setup(client, [])
+    client[2].setattr(
+        api_stage3_routes,
+        "_scan_project_media",
+        lambda *_a, **_k: {
+            "sources": [
+                {"source_id": "unused", "path": "/media/unused.mov", "duration": 10, "fps": 50}
+            ]
+        },
+    )
+    plan = http.get("/stage3/plan?project=BRIK").get_json()["result"]
+    response = http.post("/stage3/timeline/prepare", json={"project": "BRIK"})
+    assert response.status_code == 200
+    result = response.get_json()["result"]
+    assert result["media_count"] == 0
+    assert (
+        result["fps_conflicts"]
+        == plan["fps_conflicts"]
+        == [{"path": "/media/unused.mov", "media_fps": 50, "timeline_fps": 25, "used": False}]
+    )
+
+
+def test_prepare_reports_used_mismatched_fps_without_publishing(client) -> None:
+    http, paths = _nested_prepare_setup(
+        client,
+        [
+            _segment(
+                "snh1",
+                "snh",
+                0,
+                3,
+                source_id="v1",
+                source_in_sec=0,
+                source_out_sec=3,
+                match_status="confirmed",
+            )
+        ],
+    )
+    used = {"source_id": "v1", "path": "/media/used.mov", "duration": 10, "fps": 50}
+    client[2].setattr(
+        api_stage3_routes, "_scan_project_media", lambda *_a, **_k: {"sources": [used]}
+    )
+    client[2].setattr(
+        api_stage3_routes,
+        "map_catalog_to_timeline",
+        lambda *_a: SimpleNamespace(catalog={"v1": used}, details={}, unmapped_source_ids=[]),
+    )
+    plan = http.get("/stage3/plan?project=BRIK").get_json()["result"]
+    response = http.post("/stage3/timeline/prepare", json={"project": "BRIK"})
+    assert response.status_code == 409
+    assert response.get_json()["error_code"] == "media_fps_conflict"
+    assert response.get_json()["fps_conflicts"] == plan["fps_conflicts"]
+    assert plan["fps_conflicts"][0]["used"] is True
+    assert plan["complete_ready"] is False
+    assert not list(paths["work"].glob("*.xml"))
+
+    client[2].setattr(api_stage3_routes.threading, "Thread", _ImmediateThread)
+    started = http.post("/stage3/jobs/prepare/start", json={"project": "BRIK"}).get_json()
+    job = http.get(started["result"]["status_url"]).get_json()["result"]
+    assert job["status"] == "failed"
+    assert job["error_code"] == "media_fps_conflict"
+    assert job["fps_conflicts"] == plan["fps_conflicts"]
+
+
+def test_timeline_catalog_keeps_wav_metadata_with_matching_video() -> None:
+    catalog = {
+        "sources": [
+            {
+                "source_id": "v",
+                "relative_path": "reviews/A.mov",
+                "media_kind": "video",
+                "container_path": "/media/A.mov",
+                "has_audio": False,
+            },
+            {
+                "source_id": "a",
+                "relative_path": "reviews/A.wav",
+                "media_kind": "audio",
+                "container_path": "/media/A.wav",
+                "duration_sec": 12,
+                "audio_channels": 1,
+                "has_audio": True,
+            },
+        ]
+    }
+    [entry] = api_stage3_routes._timeline_catalog(catalog)["sources"]
+    assert entry["source_id"] == "v"
+    assert entry["external_audio_path"] == "/media/A.wav"
+    assert entry["external_audio_duration_sec"] == 12
+    assert entry["external_audio_channels"] == 1
+    assert "external_audio_path" not in catalog["sources"][0]

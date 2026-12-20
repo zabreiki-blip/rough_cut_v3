@@ -98,6 +98,43 @@ def test_valid_subframe_audio_segment_is_exported_as_one_frame() -> None:
     assert clip.findtext("end") == str(int(clip.findtext("start")) + 1)
 
 
+def test_legacy_life_placeholder_is_exported_as_video_only() -> None:
+    timeline = FullTimeline(
+        project="P",
+        fps=25,
+        segments=[
+            TimelineSegment(
+                id="life1",
+                type="life",
+                text="лайф",
+                duration_sec=2,
+                block_uid="life-1",
+                placeholder_path="/tmp/life.png",
+            )
+        ],
+    )
+    root = ET.fromstring(build_xml(timeline).split("\n", 2)[2])
+    assert root.findtext("./sequence/media/video/track/clipitem/file/name") == "life.png"
+    assert root.find("./sequence/media/audio/track/clipitem") is None
+
+
+def test_legacy_life_placeholder_requires_canonical_identity() -> None:
+    timeline = FullTimeline(
+        project="P",
+        segments=[
+            TimelineSegment(
+                id="life1",
+                type="life",
+                text="лайф",
+                duration_sec=2,
+                placeholder_path="/tmp/life.png",
+            )
+        ],
+    )
+    with pytest.raises(ValueError, match="valid canonical block_uid"):
+        build_xml(timeline)
+
+
 @pytest.mark.parametrize(
     "revision_status",
     [
